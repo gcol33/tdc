@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A LANE entropy stage no longer fails to encode a block whose model writes
+  side metadata (`PRED_2D`, `PRED_3D`): side metadata is coded as one lane,
+  since it has no element width to split by. The lane header records the
+  count, so decoding is unchanged.
+- Unoptimized Windows x64 GCC builds no longer fault in the AVX2 PAETH and
+  plane-rounding helpers, which are now always inlined.
+
 ### Changed
 
 - **New format generation: 'TDCF' container, 'TDBK' block record, both at
