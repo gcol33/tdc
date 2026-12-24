@@ -310,9 +310,13 @@ static void plane2d_nores_tile_avx2_u16(
         uint32_t px = x0;
         for (; px + 8 <= x1; px += 8) {
             __m256i pred = avx2_round_div256_epi32(vacc);
-            /* Pack 8×i32 → 8×i16: _mm256_packs_epi32 interleaves lanes,
-             * so we need a permute to get the right order. */
-            __m256i packed = _mm256_packs_epi32(pred, _mm256_setzero_si256());
+            /* Narrow 8×i32 → 8×u16 by truncation, matching the scalar
+             * (uint16_t) cast: mask to the low 16 bits so the unsigned-
+             * saturating pack never saturates. _mm256_packus_epi32
+             * interleaves lanes, so we need a permute to get the right
+             * order. */
+            pred = _mm256_and_si256(pred, _mm256_set1_epi32(0xFFFF));
+            __m256i packed = _mm256_packus_epi32(pred, _mm256_setzero_si256());
             packed = _mm256_permute4x64_epi64(packed, 0xD8); /* 0,2,1,3 */
             _mm_storeu_si128((__m128i *)(row + px),
                              _mm256_castsi256_si128(packed));
@@ -345,8 +349,11 @@ static void plane2d_nores_tile_avx2_u8(
         uint32_t px = x0;
         for (; px + 8 <= x1; px += 8) {
             __m256i pred = avx2_round_div256_epi32(vacc);
-            /* i32 → i16 → u8 narrow: two-step pack. */
-            __m256i p16 = _mm256_packs_epi32(pred, _mm256_setzero_si256());
+            /* i32 → u16 → u8 narrow by truncation, matching the scalar
+             * (uint8_t) cast: mask to the low 8 bits so neither pack
+             * saturates. */
+            pred = _mm256_and_si256(pred, _mm256_set1_epi32(0xFF));
+            __m256i p16 = _mm256_packus_epi32(pred, _mm256_setzero_si256());
             p16 = _mm256_permute4x64_epi64(p16, 0xD8);
             __m128i lo16 = _mm256_castsi256_si128(p16);
             __m128i p8 = _mm_packus_epi16(lo16, _mm_setzero_si128());
