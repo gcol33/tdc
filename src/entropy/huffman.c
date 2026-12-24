@@ -460,7 +460,7 @@ tdc_status huffman_decode(const uint8_t *src, size_t src_size,
 
     const uint8_t *payload = src + hdr_size;
     size_t         payload_bytes_avail = src_size - hdr_size;
-    size_t         payload_bytes_need  = (size_t)((hdr_payload_bits + 7u) / 8u);
+    size_t         payload_bytes_need  = (size_t)(((uint64_t)hdr_payload_bits + 7u) / 8u);
     if (payload_bytes_need > payload_bytes_avail) return TDC_E_CORRUPT;
 
     /* Empty input. */
@@ -590,7 +590,10 @@ tdc_status huffman_decode(const uint8_t *src, size_t src_size,
         /* Guard: skip 8-byte load + bswap when the bit buffer still has
          * enough for a 2-sym fast2 entry (max 22 bits).  After a refill
          * to ~56 bits, this skips ~2 iterations before re-triggering. */
-        if (br.nbits < 2 * HUFFMAN_FAST_BITS) huf_br_refill(&br);
+        if (br.nbits < 2 * HUFFMAN_FAST_BITS) {
+            huf_br_refill(&br);
+            if (huf_br_overrun(&br)) return TDC_E_CORRUPT;
+        }
         {
             uint32_t idx   = (uint32_t)(br.bits >> (64 - HUFFMAN_FAST_BITS));
             uint32_t entry = fast2[idx];
@@ -658,6 +661,11 @@ tdc_status huffman_decode(const uint8_t *src, size_t src_size,
         }
         if (L > HUFFMAN_MAX_LEN) return TDC_E_CORRUPT;
     }
+
+    /* Every symbol must have come out of the declared payload bits; a
+     * stream that needed more was truncated or carries a wrong length. */
+    if (huf_br_consumed_bits(&br, payload) > (uint64_t)hdr_payload_bits)
+        return TDC_E_CORRUPT;
 
     return TDC_OK;
 }

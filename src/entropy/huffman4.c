@@ -427,7 +427,10 @@ static tdc_status huffman4_decode(const uint8_t *src, size_t src_size,
             size_t   j = js[si];
             size_t   safe_end = (n > 0) ? n - 1 : 0;
             for (; j < safe_end; ) {
-                if (b->nbits < HUFFMAN_FAST_BITS) huf_br_refill(b);
+                if (b->nbits < HUFFMAN_FAST_BITS) {
+                    huf_br_refill(b);
+                    if (huf_br_overrun(b)) return TDC_E_CORRUPT;
+                }
                 if (b->nbits >= HUFFMAN_FAST_BITS) {
                     uint32_t idx   = (uint32_t)(b->bits >> (64 - HUFFMAN_FAST_BITS));
                     uint32_t entry = fast2[idx];
@@ -494,6 +497,8 @@ static tdc_status huffman4_decode(const uint8_t *src, size_t src_size,
                 }
                 if (L > HUFFMAN_MAX_LEN) return TDC_E_CORRUPT;
             }
+            /* Each stream must decode from its own sub-stream bytes. */
+            if (huf_br_overrun(b)) return TDC_E_CORRUPT;
         }
     }
 

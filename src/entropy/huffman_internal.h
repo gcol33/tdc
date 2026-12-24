@@ -102,7 +102,7 @@ static inline uint64_t huf_bswap64(uint64_t v) {
 
 typedef struct {
     uint64_t       bits;   /* MSB-aligned: valid bits at 63..64-nbits */
-    int            nbits;  /* 0..64 */
+    int            nbits;  /* 0..64; negative after reading past `end` */
     const uint8_t *ptr;    /* next unread byte */
     const uint8_t *safe;   /* ptr < safe => safe to do 8-byte memcpy */
     const uint8_t *end;    /* one past last payload byte */
@@ -139,6 +139,21 @@ static inline void huf_br_refill_safe(huf_br *br) {
 static inline void huf_br_refill(huf_br *br) {
     if (br->ptr < br->safe) huf_br_refill_fast(br);
     else                     huf_br_refill_safe(br);
+}
+
+/* A reader that has run past its payload keeps handing out zero bits and
+ * counts them as a negative nbits. Non-zero means symbols decoded since
+ * the last refill did not come from the stream. Decoders test this after
+ * each refill, which also bounds nbits from below by one refill
+ * interval's worth of consumed bits. */
+static inline int huf_br_overrun(const huf_br *br) {
+    return br->nbits < 0;
+}
+
+/* Bits consumed so far by a reader that was initialized at `start`. */
+static inline uint64_t huf_br_consumed_bits(const huf_br *br,
+                                            const uint8_t *start) {
+    return (uint64_t)((int64_t)(br->ptr - start) * 8 - (int64_t)br->nbits);
 }
 
 /* ----- Shared tree-building helpers (defined in huffman.c) --------------- */
