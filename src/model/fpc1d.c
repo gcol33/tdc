@@ -358,7 +358,7 @@ static tdc_status fpc_decode(tdc_block      *out,
     if (side_size != expected_side || !side_meta) return TDC_E_CORRUPT;
 
     unsigned log2_table = side_meta[0];
-    if (log2_table > 20) return TDC_E_CORRUPT;
+    if (log2_table == 0 || log2_table > 20) return TDC_E_CORRUPT;
     const uint8_t *selectors = side_meta + 1;
 
     /* Allocate hash tables. */
