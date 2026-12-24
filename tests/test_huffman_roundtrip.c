@@ -58,7 +58,7 @@ static int roundtrip(const uint8_t *src, size_t n, const char *label) {
     ASSERT_OR_DIE(dec != NULL, "decode buffer alloc");
     st = tdc_entropy_huffman_vt.decode(enc.data, enc.size, dec, n);
     ASSERT_OR_DIE(st == TDC_OK, "decode failed");
-    ASSERT_OR_DIE(memcmp(dec, src, n) == 0, "round-trip mismatch");
+    ASSERT_OR_DIE(n == 0 || memcmp(dec, src, n) == 0, "round-trip mismatch");
 
     printf("  [%s] %zu -> %zu (%.1f%%)\n",
            label, n, enc.size, n ? 100.0 * (double)enc.size / (double)n : 0.0);

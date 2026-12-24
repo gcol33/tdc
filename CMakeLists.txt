@@ -335,6 +335,10 @@ if(TDC_BUILD_TESTS)
     target_link_libraries(test_entropy_corrupt PRIVATE tdc)
     add_test(NAME entropy_corrupt COMMAND test_entropy_corrupt)
 
+    add_executable(test_driver_regressions tests/test_driver_regressions.c)
+    target_link_libraries(test_driver_regressions PRIVATE tdc)
+    add_test(NAME driver_regressions COMMAND test_driver_regressions)
+
     add_executable(test_stress_roundtrip tests/test_stress_roundtrip.c)
     target_link_libraries(test_stress_roundtrip PRIVATE tdc)
     add_test(NAME stress_roundtrip COMMAND test_stress_roundtrip)
