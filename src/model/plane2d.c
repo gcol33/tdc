@@ -228,11 +228,24 @@ static inline int64_t round_div256_i64(int64_t acc) {
     return (q ^ sign) - sign;
 }
 
+/* Same rounding as round_div256_i64 for every int32 `acc`. The magnitude
+ * is taken in uint32 so that `|acc| + 128` cannot overflow near INT32_MAX
+ * (a prediction of 2^23) and INT32_MIN has a magnitude. */
 static inline int32_t round_div256_i32(int32_t acc) {
-    int32_t sign = acc >> 31;
-    int32_t abs_acc = (acc ^ sign) - sign;
-    int32_t q = (abs_acc + 128) >> 8;
-    return (q ^ sign) - sign;
+    uint32_t sign    = (uint32_t)(acc >> 31);
+    uint32_t abs_acc = ((uint32_t)acc ^ sign) - sign;
+    uint32_t q       = (abs_acc + 128u) >> 8;
+    return (int32_t)((q ^ sign) - sign);
+}
+
+/* Fixed-point accumulator value `start + slope * steps`, modulo 2^32. The
+ * int32 tile paths step their accumulator one slope past the last pixel
+ * of a row and build per-lane offsets up to 8 slopes wide; those values
+ * are never rounded into a prediction, and computing them in uint32 keeps
+ * them defined when the in-tile range already reaches INT32_MAX. */
+static inline uint32_t plane2d_acc32(int32_t start, int32_t slope,
+                                     uint32_t steps) {
+    return (uint32_t)start + (uint32_t)slope * steps;
 }
 
 static inline int64_t plane2d_eval(const int32_t *coeffs_for_tile,
@@ -262,20 +275,29 @@ TDC_SIMD_INLINE __m256i avx2_round_div256_epi32(__m256i acc) {
     return _mm256_sub_epi32(_mm256_xor_si256(q, sign), sign);
 }
 
+/* Lane offsets {0, b, 2b, ..., 7b} for an 8-wide accumulator and its
+ * per-iteration step 8b in *step. */
+TDC_SIMD_INLINE __m256i avx2_slope_ramp(int32_t b32, __m256i *step) {
+    *step = _mm256_set1_epi32((int32_t)plane2d_acc32(0, b32, 8u));
+    return _mm256_set_epi32(
+        (int32_t)plane2d_acc32(0, b32, 7u), (int32_t)plane2d_acc32(0, b32, 6u),
+        (int32_t)plane2d_acc32(0, b32, 5u), (int32_t)plane2d_acc32(0, b32, 4u),
+        (int32_t)plane2d_acc32(0, b32, 3u), (int32_t)plane2d_acc32(0, b32, 2u),
+        (int32_t)plane2d_acc32(0, b32, 1u), 0);
+}
+
 static void plane2d_nores_tile_avx2_u32(
         uint32_t *out, int64_t nx,
         uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
         int32_t a32, int32_t b32, int32_t c32)
 {
-    __m256i vb8  = _mm256_set1_epi32(b32 * 8);
-    __m256i init = _mm256_set_epi32(
-        b32 * 7, b32 * 6, b32 * 5, b32 * 4,
-        b32 * 3, b32 * 2, b32 * 1, 0);
+    __m256i vb8;
+    __m256i init = avx2_slope_ramp(b32, &vb8);
 
     for (uint32_t py = y0; py < y1; ++py) {
         uint32_t *row = out + (int64_t)py * nx;
-        int32_t base = a32 + c32 * (int32_t)(py - y0);
-        __m256i vacc = _mm256_add_epi32(_mm256_set1_epi32(base), init);
+        uint32_t base = plane2d_acc32(a32, c32, py - y0);
+        __m256i vacc = _mm256_add_epi32(_mm256_set1_epi32((int32_t)base), init);
         uint32_t px = x0;
         for (; px + 8 <= x1; px += 8) {
             __m256i pred = avx2_round_div256_epi32(vacc);
@@ -284,10 +306,10 @@ static void plane2d_nores_tile_avx2_u32(
         }
         /* Scalar tail */
         if (px < x1) {
-            int32_t acc = base + b32 * (int32_t)(px - x0);
+            uint32_t acc = base + (uint32_t)b32 * (px - x0);
             for (; px < x1; ++px) {
-                row[px] = (uint32_t)round_div256_i32(acc);
-                acc += b32;
+                row[px] = (uint32_t)round_div256_i32((int32_t)acc);
+                acc += (uint32_t)b32;
             }
         }
     }
@@ -298,15 +320,13 @@ static void plane2d_nores_tile_avx2_u16(
         uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
         int32_t a32, int32_t b32, int32_t c32)
 {
-    __m256i vb8  = _mm256_set1_epi32(b32 * 8);
-    __m256i init = _mm256_set_epi32(
-        b32 * 7, b32 * 6, b32 * 5, b32 * 4,
-        b32 * 3, b32 * 2, b32 * 1, 0);
+    __m256i vb8;
+    __m256i init = avx2_slope_ramp(b32, &vb8);
 
     for (uint32_t py = y0; py < y1; ++py) {
         uint16_t *row = out + (int64_t)py * nx;
-        int32_t base = a32 + c32 * (int32_t)(py - y0);
-        __m256i vacc = _mm256_add_epi32(_mm256_set1_epi32(base), init);
+        uint32_t base = plane2d_acc32(a32, c32, py - y0);
+        __m256i vacc = _mm256_add_epi32(_mm256_set1_epi32((int32_t)base), init);
         uint32_t px = x0;
         for (; px + 8 <= x1; px += 8) {
             __m256i pred = avx2_round_div256_epi32(vacc);
@@ -323,10 +343,10 @@ static void plane2d_nores_tile_avx2_u16(
             vacc = _mm256_add_epi32(vacc, vb8);
         }
         if (px < x1) {
-            int32_t acc = base + b32 * (int32_t)(px - x0);
+            uint32_t acc = base + (uint32_t)b32 * (px - x0);
             for (; px < x1; ++px) {
-                row[px] = (uint16_t)round_div256_i32(acc);
-                acc += b32;
+                row[px] = (uint16_t)round_div256_i32((int32_t)acc);
+                acc += (uint32_t)b32;
             }
         }
     }
@@ -337,15 +357,13 @@ static void plane2d_nores_tile_avx2_u8(
         uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
         int32_t a32, int32_t b32, int32_t c32)
 {
-    __m256i vb8  = _mm256_set1_epi32(b32 * 8);
-    __m256i init = _mm256_set_epi32(
-        b32 * 7, b32 * 6, b32 * 5, b32 * 4,
-        b32 * 3, b32 * 2, b32 * 1, 0);
+    __m256i vb8;
+    __m256i init = avx2_slope_ramp(b32, &vb8);
 
     for (uint32_t py = y0; py < y1; ++py) {
         uint8_t *row = out + (int64_t)py * nx;
-        int32_t base = a32 + c32 * (int32_t)(py - y0);
-        __m256i vacc = _mm256_add_epi32(_mm256_set1_epi32(base), init);
+        uint32_t base = plane2d_acc32(a32, c32, py - y0);
+        __m256i vacc = _mm256_add_epi32(_mm256_set1_epi32((int32_t)base), init);
         uint32_t px = x0;
         for (; px + 8 <= x1; px += 8) {
             __m256i pred = avx2_round_div256_epi32(vacc);
@@ -362,10 +380,10 @@ static void plane2d_nores_tile_avx2_u8(
             vacc = _mm256_add_epi32(vacc, vb8);
         }
         if (px < x1) {
-            int32_t acc = base + b32 * (int32_t)(px - x0);
+            uint32_t acc = base + (uint32_t)b32 * (px - x0);
             for (; px < x1; ++px) {
-                row[px] = (uint8_t)round_div256_i32(acc);
-                acc += b32;
+                row[px] = (uint8_t)round_div256_i32((int32_t)acc);
+                acc += (uint32_t)b32;
             }
         }
     }
@@ -377,17 +395,15 @@ static void plane2d_res_tile_avx2_u32(
         uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
         int32_t a32, int32_t b32, int32_t c32)
 {
-    __m256i vb8  = _mm256_set1_epi32(b32 * 8);
-    __m256i init = _mm256_set_epi32(
-        b32 * 7, b32 * 6, b32 * 5, b32 * 4,
-        b32 * 3, b32 * 2, b32 * 1, 0);
+    __m256i vb8;
+    __m256i init = avx2_slope_ramp(b32, &vb8);
 
     for (uint32_t py = y0; py < y1; ++py) {
         int64_t row_off = (int64_t)py * nx;
         uint32_t *orow = out + row_off;
         const uint32_t *rrow = res + row_off;
-        int32_t base = a32 + c32 * (int32_t)(py - y0);
-        __m256i vacc = _mm256_add_epi32(_mm256_set1_epi32(base), init);
+        uint32_t base = plane2d_acc32(a32, c32, py - y0);
+        __m256i vacc = _mm256_add_epi32(_mm256_set1_epi32((int32_t)base), init);
         uint32_t px = x0;
         for (; px + 8 <= x1; px += 8) {
             __m256i pred = avx2_round_div256_epi32(vacc);
@@ -397,11 +413,11 @@ static void plane2d_res_tile_avx2_u32(
             vacc = _mm256_add_epi32(vacc, vb8);
         }
         if (px < x1) {
-            int32_t acc = base + b32 * (int32_t)(px - x0);
+            uint32_t acc = base + (uint32_t)b32 * (px - x0);
             for (; px < x1; ++px) {
                 int64_t idx = row_off + (int64_t)px;
-                orow[px] = res[idx] + (uint32_t)round_div256_i32(acc);
-                acc += b32;
+                orow[px] = res[idx] + (uint32_t)round_div256_i32((int32_t)acc);
+                acc += (uint32_t)b32;
             }
         }
     }
@@ -912,13 +928,12 @@ static tdc_status plane2d_decode(tdc_block      *out,
             int32_t a32 = cf[0], b32 = cf[1], c32 = cf[2]; \
             for (uint32_t py = y0; py < y1; ++py) { \
                 int64_t row_off = (int64_t)py * nx; \
-                int32_t base = a32 + c32 * (int32_t)(py - y0); \
-                int32_t acc  = base; \
+                uint32_t acc = plane2d_acc32(a32, c32, py - y0); \
                 for (uint32_t px = x0; px < x1; ++px) { \
                     int64_t idx = row_off + (int64_t)px; \
-                    int32_t pred = round_div256_i32(acc); \
+                    int32_t pred = round_div256_i32((int32_t)acc); \
                     out_typed[idx] = (T_U)((T_U)res_typed[idx] + (T_U)pred); \
-                    acc += b32; \
+                    acc += (uint32_t)b32; \
                 } \
             } \
         } \
@@ -928,12 +943,11 @@ static tdc_status plane2d_decode(tdc_block      *out,
         int32_t a32 = cf[0], b32 = cf[1], c32 = cf[2]; \
         for (uint32_t py = y0; py < y1; ++py) { \
             int64_t row_off = (int64_t)py * nx; \
-            int32_t base = a32 + c32 * (int32_t)(py - y0); \
-            int32_t acc  = base; \
+            uint32_t acc = plane2d_acc32(a32, c32, py - y0); \
             for (uint32_t px = x0; px < x1; ++px) { \
                 out_typed[row_off + (int64_t)px] = \
-                    (T_U)round_div256_i32(acc); \
-                acc += b32; \
+                    (T_U)round_div256_i32((int32_t)acc); \
+                acc += (uint32_t)b32; \
             } \
         } \
     } while (0)
@@ -941,13 +955,12 @@ static tdc_status plane2d_decode(tdc_block      *out,
         int32_t a32 = cf[0], b32 = cf[1], c32 = cf[2]; \
         for (uint32_t py = y0; py < y1; ++py) { \
             int64_t row_off = (int64_t)py * nx; \
-            int32_t base = a32 + c32 * (int32_t)(py - y0); \
-            int32_t acc  = base; \
+            uint32_t acc = plane2d_acc32(a32, c32, py - y0); \
             for (uint32_t px = x0; px < x1; ++px) { \
                 int64_t idx = row_off + (int64_t)px; \
-                int32_t pred = round_div256_i32(acc); \
+                int32_t pred = round_div256_i32((int32_t)acc); \
                 out_typed[idx] = (T_U)((T_U)res_typed[idx] + (T_U)pred); \
-                acc += b32; \
+                acc += (uint32_t)b32; \
             } \
         } \
     } while (0)
