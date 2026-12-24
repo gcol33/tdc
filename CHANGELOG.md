@@ -14,6 +14,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   count, so decoding is unchanged.
 - Unoptimized Windows x64 GCC builds no longer fault in the AVX2 PAETH and
   plane-rounding helpers, which are now always inlined.
+- `PLANE_2D` decodes exact-plane tiles at least 8 pixels wide correctly for
+  `i8` rasters with negative values and `u16` rasters with values of 32768 or
+  more. The AVX2 no-residual kernels narrowed with saturating packs, so such
+  pixels came back as 0 (`i8`) or 32767 (`u16`) with no error.
+- A block encoded with `BIT_SHUFFLE` decodes when its element count is not a
+  multiple of 8. The decoder's size walk assumed the transform kept the byte
+  count and rejected these records as corrupt.
+- A zero-residual block decodes regardless of the transform ids in its
+  header. The encoder skips the chain for such blocks, so a chain that does
+  not fit the residual dtype (for example `ZIGZAG` over `PLANE_2D` on `u16`)
+  was written but could not be read back.
+- `tdc_encode_block` returns `TDC_E_INVAL` for a transform chain with a
+  `NONE` slot before a real transform, as it already did for the entropy
+  chain. It used to write a record that the decoder rejected.
+- `LZ` and `LZ_STREAMS` release the sequence array when the parse
+  finds no match; each such encode leaked one allocation.
+- A decode that fails while parsing transform params releases the
+  side-metadata scratch buffers.
+- The `LZ_SPLIT` decoder bounds every descriptor read and does its length
+  arithmetic in 64 bits. A corrupt stream could read past the descriptor
+  buffer, or wrap a 32-bit length check and write past the output.
+- `FPC_1D` rejects side metadata with a zero table-size exponent.
 
 ### Changed
 
