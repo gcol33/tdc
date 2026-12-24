@@ -160,7 +160,7 @@ tdc_status driver_decode_block_impl(const uint8_t        *src,
     st = driver_xform_params_parse(&xparams, hdr.xform_ids,
                                    xform_params_p,
                                    (size_t)hdr.xform_params_size);
-    if (st != TDC_OK) return st;
+    if (st != TDC_OK) goto cleanup_side;
 
     /* ----- Stage 1b: forward dtype walk for the transform chain -------- */
     /*
@@ -193,7 +193,11 @@ tdc_status driver_decode_block_impl(const uint8_t        *src,
     size_t    xform_in_bytes[TDC_MAX_TRANSFORMS];
     tdc_dtype walk = residual_dtype;
     size_t    walk_bytes = (size_t)residual_len * residual_elem_size;
-    for (int i = 0; i < TDC_MAX_TRANSFORMS; ++i) {
+    /* A zero-residual record never ran its transform chain on encode, so
+     * the chain ids in its header were not checked against the residual
+     * dtype there and are not walked here. */
+    const int zero_residual = (hdr.flags & TDC_BLOCK_FLAG_ZERO_RESIDUAL) != 0;
+    for (int i = 0; i < TDC_MAX_TRANSFORMS && !zero_residual; ++i) {
         tdc_xform_id xid = (tdc_xform_id)hdr.xform_ids[i];
         if (xid == TDC_XFORM_NONE) break;
         if (!tdc_xform_get(xid)) { st = TDC_E_UNSUPPORTED; goto cleanup_side; }
@@ -203,8 +207,10 @@ tdc_status driver_decode_block_impl(const uint8_t        *src,
         if (next == (tdc_dtype)0) { st = TDC_E_UNSUPPORTED; goto cleanup_side; }
         size_t next_elem_size = tdc_dtype_size(next);
         if (next_elem_size == 0) { st = TDC_E_UNSUPPORTED; goto cleanup_side; }
+        size_t next_bytes = driver_xform_out_bytes(xid, walk, walk_bytes, next);
+        if (next_bytes == SIZE_MAX) { st = TDC_E_CORRUPT; goto cleanup_side; }
         walk       = next;
-        walk_bytes = (size_t)residual_len * next_elem_size;
+        walk_bytes = next_bytes;
         chain_len  = i + 1;
     }
 
@@ -213,7 +219,6 @@ tdc_status driver_decode_block_impl(const uint8_t        *src,
      * skipped entirely and payload_size and xform_params_size are both
      * zero. uncompressed_size still carries the logical residual byte
      * count, reinterpreted as residual_len * residual_elem_size directly. */
-    const int zero_residual = (hdr.flags & TDC_BLOCK_FLAG_ZERO_RESIDUAL) != 0;
     if (zero_residual) {
         if (hdr.payload_size != 0u || hdr.xform_params_size != 0u) { st = TDC_E_CORRUPT; goto cleanup_side; }
         size_t residual_bytes = (size_t)residual_len * residual_elem_size;

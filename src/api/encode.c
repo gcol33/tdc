@@ -109,6 +109,17 @@ tdc_status tdc_encode_block(const tdc_block      *src,
         entropy_len = i + 1;
     }
 
+    /* The transform chain uses the same sticky terminator: a transform
+     * after a NONE slot would never run, yet its id would reach the block
+     * header, which tdc_block_record_validate rejects on decode. */
+    for (int i = 0; i < TDC_MAX_TRANSFORMS; ++i) {
+        if (spec->xform[i] != TDC_XFORM_NONE) continue;
+        for (int j = i + 1; j < TDC_MAX_TRANSFORMS; ++j) {
+            if (spec->xform[j] != TDC_XFORM_NONE) return TDC_E_INVAL;
+        }
+        break;
+    }
+
     /* ----- Stage 1: model encode --------------------------------------- */
 
     tdc_buffer bufs[2];

@@ -430,6 +430,34 @@ static inline tdc_dtype driver_xform_out_dtype(tdc_xform_id xid,
     }
 }
 
+/* ----- Static transform byte-size walk ------------------------------------ */
+/*
+ * Returns the encoder OUTPUT byte count of `xid` for `in_bytes` bytes of
+ * dtype `in`, given the output dtype `out` (from driver_xform_out_dtype).
+ *
+ * Every transform maps one input element to one output element except
+ * BIT_SHUFFLE, which emits (elem_size * 8) bit planes of ceil(n_elems / 8)
+ * bytes each, so its output is longer than its input whenever n_elems is
+ * not a multiple of 8.
+ *
+ * Returns SIZE_MAX when `in_bytes` is not a whole number of `in` elements
+ * (no encoder emits such a stream).
+ */
+static inline size_t driver_xform_out_bytes(tdc_xform_id xid,
+                                            tdc_dtype    in,
+                                            size_t       in_bytes,
+                                            tdc_dtype    out) {
+    size_t in_elem  = tdc_dtype_size(in);
+    size_t out_elem = tdc_dtype_size(out);
+    if (in_elem == 0 || out_elem == 0) return SIZE_MAX;
+    if (in_bytes % in_elem != 0)       return SIZE_MAX;
+    size_t n_elems = in_bytes / in_elem;
+    if (xid == TDC_XFORM_BIT_SHUFFLE) {
+        return in_elem * 8u * ((n_elems + 7u) / 8u);
+    }
+    return n_elems * out_elem;
+}
+
 #ifdef __cplusplus
 }
 #endif
