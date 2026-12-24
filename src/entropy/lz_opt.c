@@ -1572,12 +1572,26 @@ static tdc_status lz_split_decode(const uint8_t *src, size_t src_size,
     /* Passthrough case. */
     if (n_seqs == 0) {
         if (lit_enc_size != uncompressed_size) return TDC_E_CORRUPT;
-        if (src_size < LZ_SPLIT_HEADER_SIZE + lit_enc_size) return TDC_E_CORRUPT;
-        memcpy(dst, src + LZ_SPLIT_HEADER_SIZE, uncompressed_size);
+        if (src_size - LZ_SPLIT_HEADER_SIZE < (size_t)lit_enc_size) return TDC_E_CORRUPT;
+        if (uncompressed_size > 0)
+            memcpy(dst, src + LZ_SPLIT_HEADER_SIZE, uncompressed_size);
         return TDC_OK;
     }
 
-    if (src_size < LZ_SPLIT_HEADER_SIZE + (size_t)desc_enc_size + lit_enc_size)
+    if ((uint64_t)src_size - LZ_SPLIT_HEADER_SIZE <
+        (uint64_t)desc_enc_size + (uint64_t)lit_enc_size)
+        return TDC_E_CORRUPT;
+
+    /* Header sanity before sizing any buffer from it. Every sequence emits
+     * a match of at least LZ_MIN_MATCH bytes, literals are a subset of the
+     * output, and a sequence descriptor is at most 14 bytes (tag, one
+     * literal-length terminator, 5-byte LEB128 match extension, 2+5-byte
+     * offset) plus one byte per 255 literals. */
+    if ((uint64_t)n_seqs * LZ_MIN_MATCH > (uint64_t)uncompressed_size)
+        return TDC_E_CORRUPT;
+    if (total_lit_size > uncompressed_size) return TDC_E_CORRUPT;
+    if ((uint64_t)desc_raw_size >
+        (uint64_t)n_seqs * 16u + (uint64_t)uncompressed_size)
         return TDC_E_CORRUPT;
 
     const uint8_t *desc_enc = src + LZ_SPLIT_HEADER_SIZE;
@@ -1598,7 +1612,7 @@ static tdc_status lz_split_decode(const uint8_t *src, size_t src_size,
     }
 
     /* Decode literal sub-stream. */
-    uint8_t *lit_raw = (uint8_t *)malloc(total_lit_size + 1);
+    uint8_t *lit_raw = (uint8_t *)malloc((size_t)total_lit_size + 1u);
     if (!lit_raw) { free(desc_raw); return TDC_E_NOMEM; }
 
     if (lit_enc_size < total_lit_size) {
@@ -1619,16 +1633,21 @@ static tdc_status lz_split_decode(const uint8_t *src, size_t src_size,
     uint32_t dst_pos = 0;
     uint32_t lit_pos = 0;
     const uint8_t *dp = desc_raw;
+    const uint8_t *dp_end = desc_raw + desc_raw_size;
 
     for (uint32_t s = 0; s < n_seqs; s++) {
+        if (dp >= dp_end) { free(desc_raw); free(lit_raw); return TDC_E_CORRUPT; }
         uint8_t tag = *dp++;
-        uint32_t ll = (uint32_t)(tag >> 4);
-        uint32_t ml_m3 = (uint32_t)(tag & 0x0F);
+        uint64_t ll = (uint64_t)(tag >> 4);
+        uint64_t ml_m3 = (uint64_t)(tag & 0x0F);
 
         /* Literal-length extension (chained-255 varint). */
         if (ll == 15u) {
             uint8_t b;
             do {
+                if (dp >= dp_end || ll > (uint64_t)lit_raw_size) {
+                    free(desc_raw); free(lit_raw); return TDC_E_CORRUPT;
+                }
                 b = *dp++;
                 ll += b;
             } while (b == 255u);
@@ -1637,42 +1656,46 @@ static tdc_status lz_split_decode(const uint8_t *src, size_t src_size,
         /* Match-length extension (LEB128). */
         if (ml_m3 == 15u) {
             uint32_t ext;
-            dp = lz_leb128_read(dp, &ext);
+            dp = lz_leb128_read_bounded(dp, dp_end, &ext);
+            if (!dp) { free(desc_raw); free(lit_raw); return TDC_E_CORRUPT; }
             ml_m3 += ext;
         }
-        uint32_t ml = ml_m3 + LZ_MIN_MATCH;
+        uint64_t ml = ml_m3 + LZ_MIN_MATCH;
 
         /* Offset. */
         uint32_t off;
-        dp = lz_offset_read(dp, &off);
+        dp = lz_offset_read_bounded(dp, dp_end, &off);
+        if (!dp) { free(desc_raw); free(lit_raw); return TDC_E_CORRUPT; }
 
         /* Copy literals from literal stream. */
         if (ll > 0) {
-            if (lit_pos + ll > lit_raw_size || dst_pos + ll > dst_size) {
+            if ((uint64_t)lit_pos + ll > (uint64_t)lit_raw_size ||
+                (uint64_t)dst_pos + ll > (uint64_t)dst_size) {
                 free(desc_raw); free(lit_raw); return TDC_E_CORRUPT;
             }
-            memcpy(dst + dst_pos, lit_raw + lit_pos, ll);
-            dst_pos += ll;
-            lit_pos += ll;
+            memcpy(dst + dst_pos, lit_raw + lit_pos, (size_t)ll);
+            dst_pos += (uint32_t)ll;
+            lit_pos += (uint32_t)ll;
         }
 
         /* Copy match from output history. */
-        if (off == 0 || off > dst_pos || dst_pos + ml > dst_size) {
+        if (off == 0 || off > dst_pos ||
+            (uint64_t)dst_pos + ml > (uint64_t)dst_size) {
             free(desc_raw); free(lit_raw); return TDC_E_CORRUPT;
         }
         {
             uint8_t *match_dst = dst + dst_pos;
             const uint8_t *match_src = dst + dst_pos - off;
-            for (uint32_t j = 0; j < ml; j++)
+            for (uint32_t j = 0; j < (uint32_t)ml; j++)
                 match_dst[j] = match_src[j];
-            dst_pos += ml;
+            dst_pos += (uint32_t)ml;
         }
     }
 
     /* Trailing literals. */
     if (trailing_lit_len > 0) {
-        if (lit_pos + trailing_lit_len > lit_raw_size ||
-            dst_pos + trailing_lit_len > dst_size) {
+        if ((uint64_t)lit_pos + trailing_lit_len > (uint64_t)lit_raw_size ||
+            (uint64_t)dst_pos + trailing_lit_len > (uint64_t)dst_size) {
             free(desc_raw); free(lit_raw); return TDC_E_CORRUPT;
         }
         memcpy(dst + dst_pos, lit_raw + lit_pos, trailing_lit_len);
