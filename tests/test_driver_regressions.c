@@ -18,6 +18,12 @@
  *   7. LZ_SPLIT rejects descriptors that overrun their stream or whose
  *      lengths wrap 32 bits.
  *   8. FPC_1D rejects a zero table-size exponent.
+ *   9. PRED_2D over i64/u64 with neighbours at the extremes of the range.
+ *  10. PLANE_2D tiles whose fixed-point prediction reaches INT32_MAX.
+ *  11. HUFFMAN and HUFFMAN4 reject a stream whose payload ends before the
+ *      last symbol.
+ *  12. Decoder scratch comes from the caller's allocator, and an
+ *      allocation failure at any point is reported without a leak.
  */
 
 #include "tdc.h"
@@ -31,12 +37,18 @@
 
 static long g_live = 0;
 
+/* Allocations and growths requested so far, and the request number that
+ * fails (0 = none). */
+static long g_requests = 0;
+static long g_fail_at  = 0;
+
 static void *count_realloc(void *user, void *ptr, size_t new_size) {
     (void)user;
     if (new_size == 0) {
         if (ptr) { g_live--; free(ptr); }
         return NULL;
     }
+    if (++g_requests == g_fail_at) return NULL;
     if (!ptr) g_live++;
     return realloc(ptr, new_size);
 }
@@ -413,6 +425,280 @@ static int case_fpc_zero_table_exponent(void) {
     return 0;
 }
 
+/* ---- 9. PRED_2D 64-bit extremes ------------------------------------------ */
+
+static int case_pred2d_int64_extremes(void) {
+    enum { NX = 13, NY = 11 };
+    static const uint64_t vals[] = {
+        0x8000000000000000u, 0x7FFFFFFFFFFFFFFFu, 0xFFFFFFFFFFFFFFFFu, 0u,
+        0x8000000000000001u, 1u, 0x7FFFFFFFFFFFFFFEu, 0x4000000000000000u,
+        0xC000000000000000u
+    };
+    static const tdc_pred2d_kind kinds[] = {
+        TDC_PRED2D_LEFT, TDC_PRED2D_UP, TDC_PRED2D_AVERAGE, TDC_PRED2D_PAETH
+    };
+    static const tdc_dtype dtypes[] = { TDC_DT_I64, TDC_DT_U64 };
+
+    uint64_t v[NX * NY];
+    uint32_t lcg = 0x1234567u;
+    for (int i = 0; i < NX * NY; ++i) {
+        lcg  = lcg * 1664525u + 1013904223u;
+        v[i] = vals[(lcg >> 16) % (sizeof(vals) / sizeof(vals[0]))];
+    }
+
+    int rc = 0;
+    for (size_t d = 0; d < 2; ++d) {
+        for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); ++k) {
+            tdc_pred2d_params pp;
+            memset(&pp, 0, sizeof(pp));
+            pp.kind = kinds[k];
+            tdc_codec_spec s = {0};
+            s.model        = TDC_MODEL_PRED_2D;
+            s.model_params = &pp;
+            s.entropy[0]   = TDC_ENTROPY_LZ;
+
+            /* Full raster, single row and single column. */
+            static const int dims[3][2] = { {NY, NX}, {1, NX}, {NY, 1} };
+            for (int g = 0; g < 3; ++g) {
+                char label[96];
+                snprintf(label, sizeof label,
+                         "PRED_2D kind=%d + LZ | %s extremes %dx%d",
+                         (int)kinds[k], d ? "u64" : "i64",
+                         dims[g][0], dims[g][1]);
+                tdc_block b = make_block(v, dtypes[d], TDC_LAYOUT_RASTER_2D,
+                                         dims[g][0], dims[g][1]);
+                rc |= roundtrip(&b, &s, label);
+            }
+        }
+    }
+    return rc;
+}
+
+/* ---- 10. PLANE_2D predictions next to INT32_MAX / 256 --------------------- */
+
+/* Rasters around 2^23 put the 24.8 fixed-point accumulator within one
+ * rounding half-step of INT32_MAX, the upper edge of the int32 tile path.
+ * The slopes are fractional so the accumulator takes every phase, and the
+ * widths cover the vector body, its scalar tail and narrow tiles. */
+static int case_plane2d_int32_edge(void) {
+    enum { NY = 5, MAXX = 19 };
+    static const int widths[] = { 5, 7, 8, 11, 19 };
+    int32_t v[NY * MAXX], dec[NY * MAXX];
+
+    tdc_codec_spec s = {0};
+    s.model = TDC_MODEL_PLANE_2D;
+
+    for (size_t w = 0; w < sizeof(widths) / sizeof(widths[0]); ++w) {
+        int nx = widths[w];
+        for (int sign = -1; sign <= 1; sign += 2) {
+            for (int slope = 1; slope <= 40; ++slope) {
+                for (int off = -40; off <= 40; ++off) {
+                    for (int y = 0; y < NY; ++y) {
+                        for (int x = 0; x < nx; ++x) {
+                            int back = slope * (nx - 1 - x) + 3 * (NY - 1 - y);
+                            v[y * nx + x] =
+                                sign * ((1 << 23) - (back - off + 40) / 16);
+                        }
+                    }
+                    tdc_block b = make_block(v, TDC_DT_I32,
+                                             TDC_LAYOUT_RASTER_2D, NY, nx);
+                    tdc_buffer enc = make_buffer();
+                    tdc_status st = tdc_encode_block(&b, &s, &enc);
+                    tdc_block dst = b;
+                    dst.data = dec;
+                    if (st == TDC_OK)
+                        st = tdc_decode_block(enc.data, enc.size, &dst);
+                    free_buffer(&enc);
+                    if (st != TDC_OK ||
+                        memcmp(v, dec, (size_t)(NY * nx) * sizeof(v[0])) != 0) {
+                        fprintf(stderr,
+                                "FAIL: PLANE_2D i32 near %d*2^23, nx=%d "
+                                "slope=%d/16 off=%d/16: %s\n",
+                                sign, nx, slope, off, tdc_strerror(st));
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    printf("  [PLANE_2D] i32 planes next to +-2^23 round-trip\n");
+    return 0;
+}
+
+/* ---- 11. Huffman streams that end early ---------------------------------- */
+
+static int case_huffman_truncated_payload(void) {
+    enum { N = 1000 };
+    uint8_t src[N], out[N + 16];
+    for (int i = 0; i < N; ++i) {
+        int r = (i * 7919) % 16;
+        src[i] = (uint8_t)(r < 8 ? 0 : r < 12 ? 1 : r);
+    }
+
+    /* Single stream: shorten the declared payload bit count (u32 at byte
+     * 4) and leave the bytes in place. */
+    const tdc_entropy_vt *vt = tdc_entropy_get(TDC_ENTROPY_HUFFMAN);
+    static const size_t lens[] = { 2, 9, 100, N };
+    for (size_t k = 0; k < sizeof(lens) / sizeof(lens[0]); ++k) {
+        tdc_buffer enc = make_buffer();
+        ASSERT_OR_DIE(vt->encode(src, lens[k], NULL, &enc) == TDC_OK,
+                      "HUFFMAN encode");
+        ASSERT_OR_DIE(vt->decode(enc.data, enc.size, out, lens[k]) == TDC_OK &&
+                      memcmp(out, src, lens[k]) == 0, "HUFFMAN round-trip");
+        uint32_t bits;
+        memcpy(&bits, enc.data + 4, 4);
+        for (uint32_t cut = 1; cut <= bits; cut += 1u + bits / 97u) {
+            put_u32(enc.data + 4, bits - cut);
+            tdc_status st = vt->decode(enc.data, enc.size, out, lens[k]);
+            if (st != TDC_E_CORRUPT) {
+                fprintf(stderr, "FAIL: HUFFMAN n=%zu short by %u bits -> %s\n",
+                        lens[k], (unsigned)cut, tdc_strerror(st));
+                free_buffer(&enc);
+                return 1;
+            }
+        }
+        /* A bit count whose byte size wraps 32 bits. */
+        put_u32(enc.data + 4, 0xFFFFFFFFu);
+        ASSERT_OR_DIE(vt->decode(enc.data, enc.size, out, lens[k]) ==
+                          TDC_E_CORRUPT,
+                      "HUFFMAN: bit count past the stream must be E_CORRUPT");
+        free_buffer(&enc);
+    }
+
+    /* Four streams: drop whole bytes from the last sub-stream, whose size
+     * is what remains of the input. */
+    vt = tdc_entropy_get(TDC_ENTROPY_HUFFMAN4);
+    tdc_buffer enc = make_buffer();
+    ASSERT_OR_DIE(vt->encode(src, N, NULL, &enc) == TDC_OK, "HUFFMAN4 encode");
+    ASSERT_OR_DIE(vt->decode(enc.data, enc.size, out, N) == TDC_OK &&
+                  memcmp(out, src, N) == 0, "HUFFMAN4 round-trip");
+    for (size_t cut = 1; cut <= 40; ++cut) {
+        tdc_status st = vt->decode(enc.data, enc.size - cut, out, N);
+        if (st != TDC_E_CORRUPT) {
+            fprintf(stderr, "FAIL: HUFFMAN4 short by %zu bytes -> %s\n",
+                    cut, tdc_strerror(st));
+            free_buffer(&enc);
+            return 1;
+        }
+    }
+    free_buffer(&enc);
+    printf("  [HUFFMAN, HUFFMAN4] short payloads rejected\n");
+    return 0;
+}
+
+/* ---- 12. Decoder scratch comes from the caller's allocator --------------- */
+
+/* Decode `enc` through tdc_decode_block_ex; returns the number of
+ * allocator requests, or -1 on failure. */
+static long count_decode_requests(const tdc_buffer *enc, const tdc_block *src) {
+    size_t bytes = (size_t)tdc_shape_n_elems(&src->shape) *
+                   tdc_dtype_size(src->dtype);
+    void *dec = malloc(bytes);
+    if (!dec) return -1;
+    tdc_block dst = *src;
+    dst.data = dec;
+    tdc_buffer scratch = make_buffer();
+    long before = g_requests;
+    tdc_status st = tdc_decode_block_ex(enc->data, enc->size, &dst, &scratch);
+    long used = g_requests - before;
+    free(dec);
+    return st == TDC_OK ? used : -1;
+}
+
+static int check_decode_scratch(const tdc_block *src, const tdc_codec_spec *spec,
+                                const tdc_codec_spec *base, const char *label) {
+    tdc_buffer enc = make_buffer(), ref = make_buffer();
+    ASSERT_OR_DIE(tdc_encode_block(src, spec, &enc) == TDC_OK, "encode");
+    ASSERT_OR_DIE(tdc_encode_block(src, base, &ref) == TDC_OK, "encode base");
+    long n_enc = count_decode_requests(&enc, src);
+    long n_ref = count_decode_requests(&ref, src);
+    free_buffer(&ref);
+    ASSERT_OR_DIE(n_enc >= 0 && n_ref >= 0, "decode");
+    if (n_enc <= n_ref) {
+        fprintf(stderr, "FAIL [%s]: %ld allocator requests, %ld without the "
+                "scratch-using stage\n", label, n_enc, n_ref);
+        free_buffer(&enc);
+        return 1;
+    }
+
+    size_t bytes = (size_t)tdc_shape_n_elems(&src->shape) *
+                   tdc_dtype_size(src->dtype);
+    void *dec = malloc(bytes);
+    ASSERT_OR_DIE(dec != NULL, "malloc");
+    for (long k = 1; k <= n_enc; ++k) {
+        tdc_block dst = *src;
+        dst.data = dec;
+        tdc_buffer scratch = make_buffer();
+        long live = g_live;
+        g_fail_at = g_requests + k;
+        tdc_status st = tdc_decode_block_ex(enc.data, enc.size, &dst, &scratch);
+        g_fail_at = 0;
+        if (st != TDC_E_NOMEM || g_live != live) {
+            fprintf(stderr, "FAIL [%s]: request %ld failing -> %s, "
+                    "%ld allocation(s) left\n", label, k, tdc_strerror(st),
+                    g_live - live);
+            free(dec);
+            free_buffer(&enc);
+            return 1;
+        }
+    }
+    free(dec);
+    free_buffer(&enc);
+    printf("  [%s] %ld allocator requests, each failure reported\n",
+           label, n_enc);
+    return 0;
+}
+
+static int case_decode_scratch_allocator(void) {
+    enum { N = 6000 };
+    static uint8_t text[N];
+    uint32_t lcg = 99u;
+    for (int i = 0; i < N; ++i) {
+        lcg = lcg * 1664525u + 1013904223u;
+        text[i] = (i % 40 < 24) ? (uint8_t)(i % 40) : (uint8_t)((lcg >> 24) & 31u);
+    }
+    tdc_block b = make_block(text, TDC_DT_U8, TDC_LAYOUT_VECTOR_1D, N, 0);
+    int rc = 0;
+
+    /* LZ decodes straight into the output and takes no scratch. */
+    tdc_codec_spec lz = tdc_codec_spec_raw();
+    lz.entropy[0] = TDC_ENTROPY_LZ;
+    tdc_codec_spec s = tdc_codec_spec_raw();
+    s.entropy[0] = TDC_ENTROPY_LZ_SPLIT;
+    rc |= check_decode_scratch(&b, &s, &lz, "RAW + LZ_SPLIT");
+    s.entropy[0] = TDC_ENTROPY_LZ_STREAMS;
+    rc |= check_decode_scratch(&b, &s, &lz, "RAW + LZ_STREAMS");
+
+    enum { NF = 24 * 16 };
+    static double f[NF];
+    for (int i = 0; i < NF; ++i) f[i] = 10.0 + 0.5 * (double)((i * 31) % 17);
+
+    tdc_codec_spec plain = tdc_codec_spec_raw();
+    plain.entropy[0] = TDC_ENTROPY_LZ;
+    tdc_block bf = make_block(f, TDC_DT_F64, TDC_LAYOUT_VECTOR_1D, NF, 0);
+    tdc_codec_spec fpc = plain;
+    fpc.model = TDC_MODEL_FPC_1D;
+    /* The baselines carry side metadata too but decode without scratch. */
+    tdc_codec_spec side = plain;
+    side.model = TDC_MODEL_DICT_NUMERIC_1D;
+    rc |= check_decode_scratch(&bf, &fpc, &side, "FPC_1D + LZ");
+
+    tdc_quantize_pred2d_params qp;
+    memset(&qp, 0, sizeof(qp));
+    qp.scale  = 2.0;
+    qp.offset = 0.0;
+    qp.target = TDC_DT_I16;
+    qp.kind   = TDC_PRED2D_PAETH;
+    tdc_block br = make_block(f, TDC_DT_F64, TDC_LAYOUT_RASTER_2D, 16, 24);
+    tdc_codec_spec q = plain;
+    q.model        = TDC_MODEL_QUANTIZE_PRED_2D;
+    q.model_params = &qp;
+    tdc_codec_spec p2 = plain;
+    p2.model = TDC_MODEL_PRED_2D;
+    rc |= check_decode_scratch(&br, &q, &p2, "QUANTIZE_PRED_2D + LZ");
+    return rc;
+}
+
 /* ---- Main ---------------------------------------------------------------- */
 
 int main(void) {
@@ -426,6 +712,10 @@ int main(void) {
     rc |= case_decode_error_no_leak();
     rc |= case_lz_split_corrupt();
     rc |= case_fpc_zero_table_exponent();
+    rc |= case_pred2d_int64_extremes();
+    rc |= case_plane2d_int32_edge();
+    rc |= case_huffman_truncated_payload();
+    rc |= case_decode_scratch_allocator();
 
     if (g_live != 0) {
         fprintf(stderr, "FAIL: %ld allocation(s) still live at exit\n", g_live);

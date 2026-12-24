@@ -36,6 +36,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   arithmetic in 64 bits. A corrupt stream could read past the descriptor
   buffer, or wrap a 32-bit length check and write past the output.
 - `FPC_1D` rejects side metadata with a zero table-size exponent.
+- `PRED_2D` on `i64`/`u64` does its neighbour arithmetic modulo 2^64 with
+  unsigned operands. Values near the ends of the int64 range overflowed a
+  signed type, which is undefined in C, so encoder and decoder were not
+  guaranteed to agree. Residuals are unchanged.
+- `PLANE_2D` decodes `i32`/`u32` tiles whose predicted value rounds to 2^23
+  correctly. The int32 tile path overflowed while rounding and returned
+  -2^23 for such pixels with no error. Records already written decode
+  correctly; the encoder was not affected.
+- `HUFFMAN` and `HUFFMAN4` return `TDC_E_CORRUPT` for a stream that ends
+  before the last symbol. The decoders filled the rest of the output from
+  zero bits and returned `TDC_OK`.
+- `tdc_decode_block_ex` takes all scratch memory from the caller's allocator.
+  `LZ_SPLIT`, `LZ_STREAMS`, `FPC_1D` and `QUANTIZE_PRED_2D` used the C
+  runtime's.
+- A block encoded with a runtime-registered transform decodes. The decoder
+  rejected every user-range transform id. The transform must keep the dtype
+  and byte count of its input, and a registered model must emit its residual
+  in the input dtype; `tdc_encode_block` returns `TDC_E_UNSUPPORTED`
+  otherwise, since the record could not be read back.
 
 ### Changed
 
