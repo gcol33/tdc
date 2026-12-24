@@ -3,7 +3,8 @@
  *
  * Shared output-buffer growth helper. Single source of truth for the
  * "grow tdc_buffer to at least N bytes via realloc_fn" pattern that
- * every encode path needs.
+ * every encode path needs. Also home of the libc-backed allocator used
+ * by entry points that are not handed one.
  *
  * Lifted from the three independent copies that previously lived in
  * src/entropy/lz.c, src/transform/shuffle.c, and src/transform/quantize.c
@@ -35,10 +36,45 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* ----- Libc-backed allocator ---------------------------------------------- */
+/*
+ * Entry points that take no caller allocator (tdc_decode_block,
+ * tdc_decode_block_into, a bare tdc_entropy_vt::decode call on a backend
+ * that needs scratch) wrap libc in a tdc_buffer so everything below them
+ * still allocates through realloc_fn. This is the only place in tdc that
+ * calls realloc/free directly.
+ */
+static inline void *tdc_libc_realloc(void *user, void *ptr, size_t new_size) {
+    (void)user;
+    if (new_size == 0) { free(ptr); return NULL; }
+    return realloc(ptr, new_size);
+}
+
+static inline tdc_buffer tdc_libc_alloc_parent(void) {
+    tdc_buffer b;
+    b.data       = NULL;
+    b.size       = 0;
+    b.capacity   = 0;
+    b.realloc_fn = tdc_libc_realloc;
+    b.user       = NULL;
+    return b;
+}
+
+/* Scratch block of n bytes from the allocator carried by `alloc`; only
+ * its realloc_fn/user are used. tdc_scratch_free accepts NULL. */
+static inline void *tdc_scratch_alloc(const tdc_buffer *alloc, size_t n) {
+    return alloc->realloc_fn(alloc->user, NULL, n ? n : 1u);
+}
+
+static inline void tdc_scratch_free(const tdc_buffer *alloc, void *p) {
+    if (p) (void)alloc->realloc_fn(alloc->user, p, 0);
+}
 
 static inline tdc_status tdc_buf_reserve(tdc_buffer *buf, size_t need) {
     if (buf->capacity >= need) return TDC_OK;

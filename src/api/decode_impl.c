@@ -38,6 +38,7 @@
 #include "../core/log.h"
 #include "../core/timer.h"
 #include "driver_internal.h"
+#include "../model/model_internal.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -318,10 +319,10 @@ run_model:
      * column) skip the model's reconstruction step entirely. */
     if (!run_model) { st = TDC_OK; goto cleanup; }
 
-    st = model_vt->decode(dst, NULL, residual_dtype,
-                          bufs[cur].data, bufs[cur].size,
-                          (side_size > 0) ? side_meta_p : NULL,
-                          side_size);
+    st = tdc_model_decode_with(model_vt, dst, residual_dtype,
+                               bufs[cur].data, bufs[cur].size,
+                               (side_size > 0) ? side_meta_p : NULL,
+                               side_size, scratch_parent);
     if (st != TDC_OK) goto cleanup;
     if (dec_timing_on) { double t1 = tdc_now_secs(); t_model = t1 - dt0; }
 

@@ -35,6 +35,35 @@ extern const tdc_model_vt tdc_model_dict_numeric_1d_vt;
 extern const tdc_model_vt tdc_model_sparse_zero_1d_vt;
 extern const tdc_model_vt tdc_model_quantize_pred2d_vt;
 
+/* ----- Decode with a caller allocator -------------------------------------
+ *
+ * tdc_model_vt::decode carries no allocator. A model that needs scratch
+ * memory to decode implements the *_decode_alloc signature below, taking
+ * its scratch from `alloc` (only realloc_fn/user are read), and points its
+ * vtable .decode at a wrapper that passes the libc allocator.
+ *
+ * tdc_model_decode_with() is the driver-side entry: it runs vt's decode
+ * with `alloc` when the model has a *_decode_alloc form and falls back to
+ * vt->decode otherwise. Adding a scratch-using model means declaring its
+ * *_decode_alloc here and listing it in tdc_model_decode_with()
+ * (src/core/registry.c). Entropy backends follow the same scheme, see
+ * src/entropy/entropy_internal.h.
+ */
+tdc_status fpc_decode_alloc(tdc_block *out, tdc_dtype residual_dtype,
+                            const uint8_t *residuals, size_t residual_size,
+                            const uint8_t *side_meta, size_t side_size,
+                            const tdc_buffer *alloc);
+tdc_status qp2_decode_alloc(tdc_block *out, tdc_dtype residual_dtype,
+                            const uint8_t *residuals, size_t residual_size,
+                            const uint8_t *side_meta, size_t side_size,
+                            const tdc_buffer *alloc);
+
+tdc_status tdc_model_decode_with(const tdc_model_vt *vt,
+                                 tdc_block *out, tdc_dtype residual_dtype,
+                                 const uint8_t *residuals, size_t residual_size,
+                                 const uint8_t *side_meta, size_t side_size,
+                                 const tdc_buffer *alloc);
+
 /* ----- Cross-stage residual dtype helpers ---------------------------------
  *
  * Composite models whose residual dtype depends on per-block side meta

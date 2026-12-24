@@ -7,7 +7,7 @@
  * Zero-allocation decode entry point: the caller pre-sizes dst->data and
  * pre-populates dst->dtype / dst->layout / dst->shape to match the record
  * header. No tdc_buffer argument — internal ping-pong scratch is sourced
- * from the libc allocator via driver_make_libc_scratch_parent(), identical
+ * from the libc allocator via tdc_libc_alloc_parent(), identical
  * to tdc_decode_block.
  *
  * Why a separate entry point and not a flag on tdc_decode_block? Because
@@ -98,7 +98,7 @@ tdc_status tdc_decode_block_into(const uint8_t *src, size_t src_size,
      * No extra pre-flight is needed; this wrapper exists to pin the
      * libc-backed scratch parent and to document the zero-alloc contract
      * to the caller. */
-    tdc_buffer scratch = driver_make_libc_scratch_parent();
+    tdc_buffer scratch = tdc_libc_alloc_parent();
     return driver_decode_block_impl(src, src_size, dst, &scratch, "decin",
                                     NULL, NULL, 1);
 }

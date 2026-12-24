@@ -26,6 +26,7 @@
 #include "tdc/types.h"
 
 #include "../core/buffer.h"
+#include "../entropy/entropy_internal.h"
 #include "driver_internal.h"
 
 #include <stddef.h>
@@ -144,7 +145,8 @@ tdc_status driver_entropy_chain_decode(const uint16_t *ids,
         st = tdc_buf_reserve(&bufs[nxt], (dst_size > 0 ? dst_size : 1u) + 16u);
         if (st != TDC_OK) return st;
 
-        st = evt->decode(stage_src, stage_src_size, bufs[nxt].data, dst_size);
+        st = tdc_entropy_decode_with(evt, stage_src, stage_src_size,
+                                     bufs[nxt].data, dst_size, &bufs[nxt]);
         if (st != TDC_OK) return st;
         bufs[nxt].size = dst_size;
 

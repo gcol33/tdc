@@ -35,6 +35,31 @@ extern const tdc_entropy_vt tdc_entropy_lane_vt;
 extern const tdc_entropy_vt tdc_entropy_deflate_vt;
 #endif
 
+/* ----- Decode with a caller allocator -------------------------------------
+ *
+ * tdc_entropy_vt::decode carries no allocator. A backend that needs
+ * scratch memory to decode implements the *_decode_alloc signature below,
+ * taking its scratch from `alloc` (only realloc_fn/user are read), and
+ * points its vtable .decode at a wrapper that passes the libc allocator.
+ *
+ * tdc_entropy_decode_with() is the driver-side entry: it runs vt's decode
+ * with `alloc` when the backend has a *_decode_alloc form and falls back
+ * to vt->decode otherwise. Adding a scratch-using backend means declaring
+ * its *_decode_alloc here and listing it in tdc_entropy_decode_with()
+ * (src/core/registry.c).
+ */
+tdc_status tdc_lz_split_decode_alloc(const uint8_t *src, size_t src_size,
+                                     uint8_t *dst, size_t dst_size,
+                                     const tdc_buffer *alloc);
+tdc_status tdc_lz_streams_decode_alloc(const uint8_t *src, size_t src_size,
+                                       uint8_t *dst, size_t dst_size,
+                                       const tdc_buffer *alloc);
+
+tdc_status tdc_entropy_decode_with(const tdc_entropy_vt *vt,
+                                   const uint8_t *src, size_t src_size,
+                                   uint8_t *dst, size_t dst_size,
+                                   const tdc_buffer *alloc);
+
 /* Huffman encode with pre-computed frequency table (avoids double histogram). */
 tdc_status tdc_huffman_encode_prefreq(const uint8_t *src, size_t src_size,
                                        const uint32_t freq[256],

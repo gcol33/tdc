@@ -42,9 +42,6 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>   /* calloc/free: decode-side scratch (no realloc_fn on
-                       * model decode vtable — same pattern as lz_streams.c).
-                       * Encode side uses residual_out->realloc_fn. */
 #include <string.h>
 
 #if defined(_MSC_VER)
@@ -212,31 +209,16 @@ DEFINE_FPC_DECODE(f64, uint64_t, 8u)
 
 /* ----- Scratch table allocation helpers ------------------------------------ */
 
-/*
- * Allocate two zero-initialized hash tables via realloc_fn (encode) or
- * libc calloc (decode). Returns TDC_OK or TDC_E_NOMEM.
- */
-static tdc_status fpc_alloc_tables_enc(tdc_buffer *buf,
-                                       size_t elem_size, unsigned log2_table,
-                                       void **fcm_out, void **dfcm_out) {
+/* Allocate the two zero-initialized hash tables as one block from the
+ * allocator carried by `alloc`; released through the first pointer with
+ * tdc_scratch_free. Returns TDC_OK or TDC_E_NOMEM. */
+static tdc_status fpc_alloc_tables(const tdc_buffer *alloc,
+                                   size_t elem_size, unsigned log2_table,
+                                   void **fcm_out, void **dfcm_out) {
     size_t tbl_bytes = FPC_TABLE_SIZE(log2_table) * elem_size;
-    uint8_t *p = (uint8_t *)buf->realloc_fn(buf->user, NULL, tbl_bytes * 2u);
+    uint8_t *p = (uint8_t *)tdc_scratch_alloc(alloc, tbl_bytes * 2u);
     if (!p) return TDC_E_NOMEM;
     memset(p, 0, tbl_bytes * 2u);
-    *fcm_out  = p;
-    *dfcm_out = p + tbl_bytes;
-    return TDC_OK;
-}
-
-static void fpc_free_tables_enc(tdc_buffer *buf, void *tables) {
-    if (tables) buf->realloc_fn(buf->user, tables, 0);
-}
-
-static tdc_status fpc_alloc_tables_dec(size_t elem_size, unsigned log2_table,
-                                       void **fcm_out, void **dfcm_out) {
-    size_t tbl_bytes = FPC_TABLE_SIZE(log2_table) * elem_size;
-    uint8_t *p = (uint8_t *)calloc(1, tbl_bytes * 2u);
-    if (!p) return TDC_E_NOMEM;
     *fcm_out  = p;
     *dfcm_out = p + tbl_bytes;
     return TDC_OK;
@@ -290,8 +272,8 @@ static tdc_status fpc_encode(const tdc_block *in,
 
     /* Allocate hash tables via realloc_fn. */
     void *fcm_raw = NULL, *dfcm_raw = NULL;
-    st = fpc_alloc_tables_enc(residual_out, elem_size, log2_table,
-                              &fcm_raw, &dfcm_raw);
+    st = fpc_alloc_tables(residual_out, elem_size, log2_table,
+                          &fcm_raw, &dfcm_raw);
     if (st != TDC_OK) return st;
 
     const uint8_t *src = (const uint8_t *)in->data;
@@ -312,11 +294,11 @@ static tdc_status fpc_encode(const tdc_block *in,
                            (uint64_t *)fcm_raw, (uint64_t *)dfcm_raw);
             break;
         default:
-            fpc_free_tables_enc(residual_out, fcm_raw);
+            tdc_scratch_free(residual_out, fcm_raw);
             return TDC_E_DTYPE;
     }
 
-    fpc_free_tables_enc(residual_out, fcm_raw);
+    tdc_scratch_free(residual_out, fcm_raw);
 
     residual_out->size = residual_bytes;
     side_out->size     = side_bytes;
@@ -325,12 +307,11 @@ static tdc_status fpc_encode(const tdc_block *in,
 
 /* ----- Decode entry point -------------------------------------------------- */
 
-static tdc_status fpc_decode(tdc_block      *out,
-                             const void     *params,
-                             tdc_dtype       residual_dtype,
-                             const uint8_t  *residuals, size_t residual_size,
-                             const uint8_t  *side_meta, size_t side_size) {
-    (void)params;
+tdc_status fpc_decode_alloc(tdc_block      *out,
+                            tdc_dtype       residual_dtype,
+                            const uint8_t  *residuals, size_t residual_size,
+                            const uint8_t  *side_meta, size_t side_size,
+                            const tdc_buffer *alloc) {
     if (!out) return TDC_E_INVAL;
     if (out->layout != TDC_LAYOUT_VECTOR_1D) return TDC_E_LAYOUT;
     if (out->shape.rank != 1)                return TDC_E_SHAPE;
@@ -363,8 +344,8 @@ static tdc_status fpc_decode(tdc_block      *out,
 
     /* Allocate hash tables. */
     void *fcm_raw = NULL, *dfcm_raw = NULL;
-    tdc_status st = fpc_alloc_tables_dec(elem_size, log2_table,
-                                         &fcm_raw, &dfcm_raw);
+    tdc_status st = fpc_alloc_tables(alloc, elem_size, log2_table,
+                                     &fcm_raw, &dfcm_raw);
     if (st != TDC_OK) return st;
 
     uint8_t *dst = (uint8_t *)out->data;
@@ -383,12 +364,23 @@ static tdc_status fpc_decode(tdc_block      *out,
                            (uint64_t *)fcm_raw, (uint64_t *)dfcm_raw);
             break;
         default:
-            free(fcm_raw);
+            tdc_scratch_free(alloc, fcm_raw);
             return TDC_E_DTYPE;
     }
 
-    free(fcm_raw);
+    tdc_scratch_free(alloc, fcm_raw);
     return TDC_OK;
+}
+
+static tdc_status fpc_decode(tdc_block      *out,
+                             const void     *params,
+                             tdc_dtype       residual_dtype,
+                             const uint8_t  *residuals, size_t residual_size,
+                             const uint8_t  *side_meta, size_t side_size) {
+    (void)params;
+    tdc_buffer libc_alloc = tdc_libc_alloc_parent();
+    return fpc_decode_alloc(out, residual_dtype, residuals, residual_size,
+                            side_meta, side_size, &libc_alloc);
 }
 
 /* ----- Vtable ------------------------------------------------------------- */

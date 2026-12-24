@@ -93,29 +93,6 @@ tdc_status driver_decode_block_impl(const uint8_t        *src,
                                     void                 *hook_user,
                                     int                   run_model);
 
-/* ----- Libc-backed realloc shim ------------------------------------------- */
-/*
- * Decode entry points that do NOT take a caller-supplied allocator
- * (tdc_decode_block, tdc_decode_block_into) wrap the libc allocator in a
- * tdc_buffer so the pipeline still allocates via realloc_fn. This is the
- * only place in tdc that calls realloc/free directly.
- */
-static inline void *driver_libc_realloc(void *user, void *ptr, size_t new_size) {
-    (void)user;
-    if (new_size == 0) { free(ptr); return NULL; }
-    return realloc(ptr, new_size);
-}
-
-static inline tdc_buffer driver_make_libc_scratch_parent(void) {
-    tdc_buffer b;
-    b.data       = NULL;
-    b.size       = 0;
-    b.capacity   = 0;
-    b.realloc_fn = driver_libc_realloc;
-    b.user       = NULL;
-    return b;
-}
-
 /* ----- Scratch buffer plumbing -------------------------------------------- */
 
 static inline void driver_scratch_init(tdc_buffer *s, const tdc_buffer *parent) {

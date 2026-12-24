@@ -161,3 +161,31 @@ const tdc_entropy_vt *tdc_entropy_get(tdc_entropy_id id) {
                 (uint16_t)id, s_entropy_slots, s_entropy_count);
     }
 }
+
+/* ----- Decode with a caller allocator ------------------------------------- */
+
+tdc_status tdc_model_decode_with(const tdc_model_vt *vt,
+                                 tdc_block *out, tdc_dtype residual_dtype,
+                                 const uint8_t *residuals, size_t residual_size,
+                                 const uint8_t *side_meta, size_t side_size,
+                                 const tdc_buffer *alloc) {
+    if (vt == &tdc_model_fpc1d_vt)
+        return fpc_decode_alloc(out, residual_dtype, residuals, residual_size,
+                                side_meta, side_size, alloc);
+    if (vt == &tdc_model_quantize_pred2d_vt)
+        return qp2_decode_alloc(out, residual_dtype, residuals, residual_size,
+                                side_meta, side_size, alloc);
+    return vt->decode(out, NULL, residual_dtype, residuals, residual_size,
+                      side_meta, side_size);
+}
+
+tdc_status tdc_entropy_decode_with(const tdc_entropy_vt *vt,
+                                   const uint8_t *src, size_t src_size,
+                                   uint8_t *dst, size_t dst_size,
+                                   const tdc_buffer *alloc) {
+    if (vt == &tdc_entropy_lz_split_vt)
+        return tdc_lz_split_decode_alloc(src, src_size, dst, dst_size, alloc);
+    if (vt == &tdc_entropy_lz_streams_vt)
+        return tdc_lz_streams_decode_alloc(src, src_size, dst, dst_size, alloc);
+    return vt->decode(src, src_size, dst, dst_size);
+}

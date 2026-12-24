@@ -33,7 +33,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stddef.h>
-#include <stdlib.h>   /* malloc/free in lz_split_decode (decode-side temp buffers) */
+#include <stdlib.h>
 #include <limits.h>
 
 #if defined(_MSC_VER)
@@ -1552,8 +1552,9 @@ static tdc_status lz_split_encode(const uint8_t *src, size_t src_size,
 
 /* ----- Decode -------------------------------------------------------- */
 
-static tdc_status lz_split_decode(const uint8_t *src, size_t src_size,
-                                   uint8_t *dst, size_t dst_size)
+tdc_status tdc_lz_split_decode_alloc(const uint8_t *src, size_t src_size,
+                                     uint8_t *dst, size_t dst_size,
+                                     const tdc_buffer *alloc)
 {
     if (src_size < LZ_SPLIT_HEADER_SIZE) return TDC_E_CORRUPT;
 
@@ -1599,30 +1600,28 @@ static tdc_status lz_split_decode(const uint8_t *src, size_t src_size,
 
     /* Decode descriptor sub-stream. Huffman if enc_size < raw_size,
      * passthrough if enc_size == raw_size. */
-    uint8_t *desc_raw = (uint8_t *)malloc(desc_raw_size);
-    if (!desc_raw) return TDC_E_NOMEM;
+    tdc_status st = TDC_OK;
+    uint8_t *desc_raw = (uint8_t *)tdc_scratch_alloc(alloc, desc_raw_size);
+    uint8_t *lit_raw  = (uint8_t *)tdc_scratch_alloc(alloc,
+                                                     (size_t)total_lit_size + 1u);
+    if (!desc_raw || !lit_raw) { st = TDC_E_NOMEM; goto done; }
 
     if (desc_enc_size < desc_raw_size) {
-        tdc_status st = tdc_entropy_huffman_vt.decode(
+        st = tdc_entropy_huffman_vt.decode(
             desc_enc, desc_enc_size, desc_raw, desc_raw_size);
-        if (st != TDC_OK) { free(desc_raw); return st; }
+        if (st != TDC_OK) goto done;
     } else {
-        if (desc_enc_size != desc_raw_size) { free(desc_raw); return TDC_E_CORRUPT; }
+        if (desc_enc_size != desc_raw_size) { st = TDC_E_CORRUPT; goto done; }
         memcpy(desc_raw, desc_enc, desc_raw_size);
     }
 
     /* Decode literal sub-stream. */
-    uint8_t *lit_raw = (uint8_t *)malloc((size_t)total_lit_size + 1u);
-    if (!lit_raw) { free(desc_raw); return TDC_E_NOMEM; }
-
     if (lit_enc_size < total_lit_size) {
-        tdc_status st = tdc_entropy_huffman_vt.decode(
+        st = tdc_entropy_huffman_vt.decode(
             lit_enc, lit_enc_size, lit_raw, total_lit_size);
-        if (st != TDC_OK) { free(desc_raw); free(lit_raw); return st; }
+        if (st != TDC_OK) goto done;
     } else {
-        if (lit_enc_size != total_lit_size) {
-            free(desc_raw); free(lit_raw); return TDC_E_CORRUPT;
-        }
+        if (lit_enc_size != total_lit_size) { st = TDC_E_CORRUPT; goto done; }
         memcpy(lit_raw, lit_enc, total_lit_size);
     }
     uint32_t lit_raw_size = total_lit_size;
@@ -1636,7 +1635,7 @@ static tdc_status lz_split_decode(const uint8_t *src, size_t src_size,
     const uint8_t *dp_end = desc_raw + desc_raw_size;
 
     for (uint32_t s = 0; s < n_seqs; s++) {
-        if (dp >= dp_end) { free(desc_raw); free(lit_raw); return TDC_E_CORRUPT; }
+        if (dp >= dp_end) { st = TDC_E_CORRUPT; goto done; }
         uint8_t tag = *dp++;
         uint64_t ll = (uint64_t)(tag >> 4);
         uint64_t ml_m3 = (uint64_t)(tag & 0x0F);
@@ -1646,7 +1645,7 @@ static tdc_status lz_split_decode(const uint8_t *src, size_t src_size,
             uint8_t b;
             do {
                 if (dp >= dp_end || ll > (uint64_t)lit_raw_size) {
-                    free(desc_raw); free(lit_raw); return TDC_E_CORRUPT;
+                    st = TDC_E_CORRUPT; goto done;
                 }
                 b = *dp++;
                 ll += b;
@@ -1657,7 +1656,7 @@ static tdc_status lz_split_decode(const uint8_t *src, size_t src_size,
         if (ml_m3 == 15u) {
             uint32_t ext;
             dp = lz_leb128_read_bounded(dp, dp_end, &ext);
-            if (!dp) { free(desc_raw); free(lit_raw); return TDC_E_CORRUPT; }
+            if (!dp) { st = TDC_E_CORRUPT; goto done; }
             ml_m3 += ext;
         }
         uint64_t ml = ml_m3 + LZ_MIN_MATCH;
@@ -1665,13 +1664,13 @@ static tdc_status lz_split_decode(const uint8_t *src, size_t src_size,
         /* Offset. */
         uint32_t off;
         dp = lz_offset_read_bounded(dp, dp_end, &off);
-        if (!dp) { free(desc_raw); free(lit_raw); return TDC_E_CORRUPT; }
+        if (!dp) { st = TDC_E_CORRUPT; goto done; }
 
         /* Copy literals from literal stream. */
         if (ll > 0) {
             if ((uint64_t)lit_pos + ll > (uint64_t)lit_raw_size ||
                 (uint64_t)dst_pos + ll > (uint64_t)dst_size) {
-                free(desc_raw); free(lit_raw); return TDC_E_CORRUPT;
+                st = TDC_E_CORRUPT; goto done;
             }
             memcpy(dst + dst_pos, lit_raw + lit_pos, (size_t)ll);
             dst_pos += (uint32_t)ll;
@@ -1681,7 +1680,7 @@ static tdc_status lz_split_decode(const uint8_t *src, size_t src_size,
         /* Copy match from output history. */
         if (off == 0 || off > dst_pos ||
             (uint64_t)dst_pos + ml > (uint64_t)dst_size) {
-            free(desc_raw); free(lit_raw); return TDC_E_CORRUPT;
+            st = TDC_E_CORRUPT; goto done;
         }
         {
             uint8_t *match_dst = dst + dst_pos;
@@ -1696,17 +1695,26 @@ static tdc_status lz_split_decode(const uint8_t *src, size_t src_size,
     if (trailing_lit_len > 0) {
         if ((uint64_t)lit_pos + trailing_lit_len > (uint64_t)lit_raw_size ||
             (uint64_t)dst_pos + trailing_lit_len > (uint64_t)dst_size) {
-            free(desc_raw); free(lit_raw); return TDC_E_CORRUPT;
+            st = TDC_E_CORRUPT; goto done;
         }
         memcpy(dst + dst_pos, lit_raw + lit_pos, trailing_lit_len);
         dst_pos += trailing_lit_len;
     }
 
-    free(desc_raw);
-    free(lit_raw);
+    if (dst_pos != dst_size) st = TDC_E_CORRUPT;
 
-    if (dst_pos != dst_size) return TDC_E_CORRUPT;
-    return TDC_OK;
+done:
+    tdc_scratch_free(alloc, desc_raw);
+    tdc_scratch_free(alloc, lit_raw);
+    return st;
+}
+
+static tdc_status lz_split_decode(const uint8_t *src, size_t src_size,
+                                   uint8_t *dst, size_t dst_size)
+{
+    tdc_buffer libc_alloc = tdc_libc_alloc_parent();
+    return tdc_lz_split_decode_alloc(src, src_size, dst, dst_size,
+                                     &libc_alloc);
 }
 
 const tdc_entropy_vt tdc_entropy_lz_split_vt = {

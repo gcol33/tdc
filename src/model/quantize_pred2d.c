@@ -40,12 +40,8 @@
  *   We alloc/free this through residual_out->realloc_fn so the model
  *   stays inside the project's "no bare malloc/free" rule.
  *   Decode does the symmetric: a scratch integer raster reconstructed by
- *   pred2d_decode_sweep, then dequantized into out->data. The decode
- *   vtable doesn't get a tdc_buffer for scratch — it goes through the
- *   internal driver path. We reach for libc realloc directly, gated by a
- *   single #include and a comment, in keeping with how the other
- *   variable-scratch decode paths handle it. (A future refactor will
- *   plumb a scratch tdc_buffer through model.decode for all backends.)
+ *   pred2d_decode_sweep, then dequantized into out->data. The raster
+ *   comes from the allocator the driver passes to qp2_decode_alloc.
  */
 
 #include "tdc/model.h"
@@ -60,7 +56,6 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 #include <limits.h>
 
@@ -271,12 +266,11 @@ static tdc_status qp2_encode(const tdc_block *in,
 
 /* ----- Decode ------------------------------------------------------------ */
 
-static tdc_status qp2_decode(tdc_block      *out,
-                             const void     *params,
-                             tdc_dtype       residual_dtype,
-                             const uint8_t  *residuals, size_t residual_size,
-                             const uint8_t  *side_meta, size_t side_size) {
-    (void)params;
+tdc_status qp2_decode_alloc(tdc_block      *out,
+                            tdc_dtype       residual_dtype,
+                            const uint8_t  *residuals, size_t residual_size,
+                            const uint8_t  *side_meta, size_t side_size,
+                            const tdc_buffer *alloc) {
     if (!out)                                return TDC_E_INVAL;
     if (out->layout != TDC_LAYOUT_RASTER_2D) return TDC_E_LAYOUT;
     if (out->shape.rank != 2)                return TDC_E_SHAPE;
@@ -311,13 +305,7 @@ static tdc_status qp2_decode(tdc_block      *out,
     if (n == 0) return TDC_OK;
     if (!out->data || !residuals) return TDC_E_INVAL;
 
-    /* Decode-side scratch: the existing model.decode vtable doesn't
-     * carry a tdc_buffer for scratch, so this path uses libc realloc
-     * directly. Same convention as the other variable-scratch model
-     * decoders (see plane2d.c, dict.c). A future refactor that hangs a
-     * scratch buffer off the model.decode signature replaces this with
-     * a realloc_fn call. */
-    uint8_t *qbuf = (uint8_t *)malloc(bytes);
+    uint8_t *qbuf = (uint8_t *)tdc_scratch_alloc(alloc, bytes);
     if (!qbuf) return TDC_E_NOMEM;
 
     pred2d_decode_sweep(target, kind, residuals, qbuf, nx, ny);
@@ -329,8 +317,19 @@ static tdc_status qp2_decode(tdc_block      *out,
         qp2_store_double_as(out->dtype, (uint8_t *)out->data, i, v);
     }
 
-    free(qbuf);
+    tdc_scratch_free(alloc, qbuf);
     return TDC_OK;
+}
+
+static tdc_status qp2_decode(tdc_block      *out,
+                             const void     *params,
+                             tdc_dtype       residual_dtype,
+                             const uint8_t  *residuals, size_t residual_size,
+                             const uint8_t  *side_meta, size_t side_size) {
+    (void)params;
+    tdc_buffer libc_alloc = tdc_libc_alloc_parent();
+    return qp2_decode_alloc(out, residual_dtype, residuals, residual_size,
+                            side_meta, side_size, &libc_alloc);
 }
 
 /* ----- Vtable ------------------------------------------------------------ */

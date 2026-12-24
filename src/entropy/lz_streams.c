@@ -853,7 +853,8 @@ ctx_enc_done:
  */
 static tdc_status lzs_decode_lit_context(
     const uint8_t *section, uint32_t section_size,
-    uint8_t *lit_raw, uint32_t total_lit)
+    uint8_t *lit_raw, uint32_t total_lit,
+    const tdc_buffer *alloc)
 {
     if (total_lit == 0) return TDC_OK;
     if (section_size < LZS_LIT_CTX_HDR_SIZE) return TDC_E_CORRUPT;
@@ -887,7 +888,7 @@ static tdc_status lzs_decode_lit_context(
     const uint8_t *sp = section + LZS_LIT_CTX_HDR_SIZE;
     for (uint32_t c = 0; c < LZS_LIT_N_CTX; c++) {
         if (ctx_counts[c] == 0) { sp += ctx_sizes[c]; continue; }
-        buckets[c] = (uint8_t *)malloc(ctx_counts[c]);
+        buckets[c] = (uint8_t *)tdc_scratch_alloc(alloc, ctx_counts[c]);
         if (!buckets[c]) { st = TDC_E_NOMEM; goto ctx_dec_done; }
 
         const tdc_entropy_vt *sub = lzs_sub_vt(ctx_ids[c]);
@@ -913,7 +914,7 @@ static tdc_status lzs_decode_lit_context(
 
 ctx_dec_done:
     for (uint32_t c = 0; c < LZS_LIT_N_CTX; c++)
-        free(buckets[c]);
+        tdc_scratch_free(alloc, buckets[c]);
     return st;
 }
 
@@ -2139,8 +2140,9 @@ static tdc_status lzs_reconstruct_symbols(const uint8_t *ll_dec,
 }
 
 
-static tdc_status lzs_decode(const uint8_t *src, size_t src_size,
-                              uint8_t       *dst, size_t dst_size) {
+tdc_status tdc_lz_streams_decode_alloc(const uint8_t *src, size_t src_size,
+                                       uint8_t       *dst, size_t dst_size,
+                                       const tdc_buffer *alloc) {
     if (src_size < LZS_HEADER_SIZE_V1) return TDC_E_CORRUPT;
     if (dst_size > 0 && !dst)           return TDC_E_INVAL;
 
@@ -2207,7 +2209,8 @@ static tdc_status lzs_decode(const uint8_t *src, size_t src_size,
     int use_fused = (version == 2u);  /* both split and non-split paths are fused */
     size_t u32_arrays   = use_fused ? 0 : 3u * (size_t)n_seqs * sizeof(uint32_t);
     size_t scratch_bytes = (size_t)total_lit + per_version + u32_arrays;
-    uint8_t *scratch = scratch_bytes ? (uint8_t *)malloc(scratch_bytes) : NULL;
+    uint8_t *scratch = scratch_bytes
+        ? (uint8_t *)tdc_scratch_alloc(alloc, scratch_bytes) : NULL;
     if (scratch_bytes > 0 && !scratch) return TDC_E_NOMEM;
 
     uint8_t  *lit_raw    = scratch;
@@ -2231,7 +2234,7 @@ static tdc_status lzs_decode(const uint8_t *src, size_t src_size,
     /* Decode literal stream — flat or order-1 context. */
     if (total_lit > 0) {
         if (has_lit_ctx) {
-            st = lzs_decode_lit_context(p, sz_lit, lit_raw, total_lit);
+            st = lzs_decode_lit_context(p, sz_lit, lit_raw, total_lit, alloc);
         } else {
             const tdc_entropy_vt *sub = lzs_sub_vt(id_lit);
             if (!sub) { st = TDC_E_CORRUPT; goto done; }
@@ -2314,8 +2317,15 @@ static tdc_status lzs_decode(const uint8_t *src, size_t src_size,
                            lit_lens, match_lens, match_offs, n_seqs);
 
 done:
-    free(scratch);
+    tdc_scratch_free(alloc, scratch);
     return st;
+}
+
+static tdc_status lzs_decode(const uint8_t *src, size_t src_size,
+                              uint8_t       *dst, size_t dst_size) {
+    tdc_buffer libc_alloc = tdc_libc_alloc_parent();
+    return tdc_lz_streams_decode_alloc(src, src_size, dst, dst_size,
+                                       &libc_alloc);
 }
 
 /* ----- Vtable ------------------------------------------------------------- */
