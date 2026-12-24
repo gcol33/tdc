@@ -12,6 +12,10 @@
  *   6. Rejection of vtable whose .id disagrees with the id argument.
  *   7. tdc_plugin_clear removes all registrations.
  *   8. Full encode/decode round-trip through a user-defined entropy backend.
+ *   9. Full round-trip through a user-defined transform and model, alone and
+ *      chained with core transforms.
+ *  10. A user-defined transform or model whose output dtype or size the
+ *      decoder cannot derive is refused at encode.
  */
 
 #include "tdc/plugin.h"
@@ -343,6 +347,120 @@ static void test_roundtrip_user_entropy(void) {
     PASS("roundtrip_user_entropy");
 }
 
+/* ----- Full round-trip through user-defined model and transform ----------- */
+
+/* Encode v[0..63] with `spec` and, when that succeeds, decode and compare.
+ * Returns the first failing status; TDC_E_CORRUPT for differing data. */
+static tdc_status roundtrip_i32(const tdc_codec_spec *spec) {
+    int32_t data[64], decoded[64];
+    for (int i = 0; i < 64; ++i) data[i] = i * 7 - 100;
+    memset(decoded, 0xCC, sizeof(decoded));
+
+    tdc_block blk = {0};
+    blk.data = data;
+    blk.dtype = TDC_DT_I32;
+    blk.layout = TDC_LAYOUT_VECTOR_1D;
+    blk.shape.rank = 1;
+    blk.shape.dim[0] = 64;
+    tdc_shape_set_contiguous(&blk.shape);
+
+    tdc_buffer out = {0};
+    out.realloc_fn = test_realloc;
+    tdc_status st = tdc_encode_block(&blk, spec, &out);
+    if (st == TDC_OK) {
+        tdc_block dst = blk;
+        dst.data = decoded;
+        st = tdc_decode_block(out.data, out.size, &dst);
+        if (st == TDC_OK && memcmp(data, decoded, sizeof(data)) != 0)
+            st = TDC_E_CORRUPT;
+    }
+    free(out.data);
+    return st;
+}
+
+static void test_roundtrip_user_xform_and_model(void) {
+    tdc_plugin_clear();
+    ASSERT(tdc_xform_register(USER_XFORM_ID, &dummy_xform_vt) == TDC_OK,
+           "register user transform");
+    ASSERT(tdc_model_register(USER_MODEL_ID, &dummy_model_vt) == TDC_OK,
+           "register user model");
+
+    tdc_codec_spec spec = {0};
+    spec.model = TDC_MODEL_RAW;
+    spec.xform[0] = USER_XFORM_ID;
+    ASSERT(roundtrip_i32(&spec) == TDC_OK, "RAW + user transform");
+
+    spec.model = USER_MODEL_ID;
+    ASSERT(roundtrip_i32(&spec) == TDC_OK, "user model + user transform");
+
+    spec.xform[0] = TDC_XFORM_ZIGZAG;
+    spec.xform[1] = USER_XFORM_ID;
+    spec.xform[2] = TDC_XFORM_BYTE_SHUFFLE;
+    spec.entropy[0] = TDC_ENTROPY_LZ;
+    ASSERT(roundtrip_i32(&spec) == TDC_OK,
+           "user transform between core transforms");
+
+    tdc_plugin_clear();
+    PASS("roundtrip_user_xform_and_model");
+}
+
+/* Same bytes, but labelled u32 whatever the input dtype. */
+static tdc_status relabel_xform_encode(const uint8_t *src, size_t src_size,
+                                       tdc_dtype in_dtype, const void *params,
+                                       tdc_buffer *dst, tdc_dtype *out_dtype) {
+    tdc_status st = xor_xform_encode(src, src_size, in_dtype, params, dst,
+                                     out_dtype);
+    *out_dtype = TDC_DT_U32;
+    return st;
+}
+
+/* Keeps the dtype but emits only the first half of the input. */
+static tdc_status shrink_xform_encode(const uint8_t *src, size_t src_size,
+                                      tdc_dtype in_dtype, const void *params,
+                                      tdc_buffer *dst, tdc_dtype *out_dtype) {
+    return xor_xform_encode(src, src_size / 2u, in_dtype, params, dst,
+                            out_dtype);
+}
+
+static tdc_status relabel_model_encode(const tdc_block *in, const void *params,
+                                       tdc_buffer *residual_out,
+                                       tdc_dtype *residual_dtype,
+                                       tdc_buffer *side_out) {
+    tdc_status st = dummy_model_encode(in, params, residual_out,
+                                       residual_dtype, side_out);
+    *residual_dtype = TDC_DT_U32;
+    return st;
+}
+
+static void test_reject_underivable_output(void) {
+    tdc_plugin_clear();
+    tdc_xform_vt relabel = dummy_xform_vt, shrink = dummy_xform_vt;
+    relabel.encode = relabel_xform_encode;
+    shrink.id      = (tdc_xform_id)0xFF12;
+    shrink.encode  = shrink_xform_encode;
+    tdc_model_vt model = dummy_model_vt;
+    model.encode = relabel_model_encode;
+    ASSERT(tdc_xform_register(relabel.id, &relabel) == TDC_OK, "register");
+    ASSERT(tdc_xform_register(shrink.id, &shrink) == TDC_OK, "register");
+    ASSERT(tdc_model_register(model.id, &model) == TDC_OK, "register");
+
+    tdc_codec_spec spec = {0};
+    spec.model = TDC_MODEL_RAW;
+    spec.xform[0] = relabel.id;
+    ASSERT(roundtrip_i32(&spec) == TDC_E_UNSUPPORTED,
+           "dtype-changing user transform refused");
+    spec.xform[0] = shrink.id;
+    ASSERT(roundtrip_i32(&spec) == TDC_E_UNSUPPORTED,
+           "size-changing user transform refused");
+    spec.xform[0] = TDC_XFORM_NONE;
+    spec.model = model.id;
+    ASSERT(roundtrip_i32(&spec) == TDC_E_UNSUPPORTED,
+           "dtype-changing user model refused");
+
+    tdc_plugin_clear();
+    PASS("reject_underivable_output");
+}
+
 /* ----- main --------------------------------------------------------------- */
 
 int main(void) {
@@ -356,6 +474,8 @@ int main(void) {
     test_clear();
     test_capacity_limit();
     test_roundtrip_user_entropy();
+    test_roundtrip_user_xform_and_model();
+    test_reject_underivable_output();
 
     printf("\n%d passed, %d failed\n", n_pass, n_fail);
     return n_fail > 0 ? 1 : 0;

@@ -204,14 +204,10 @@ tdc_status driver_decode_block_impl(const uint8_t        *src,
         if (!tdc_xform_get(xid)) { st = TDC_E_UNSUPPORTED; goto cleanup_side; }
         xform_in[i]       = walk;
         xform_in_bytes[i] = walk_bytes;
-        tdc_dtype next = driver_xform_out_dtype(xid, walk, xparams.xform_params[i]);
-        if (next == (tdc_dtype)0) { st = TDC_E_UNSUPPORTED; goto cleanup_side; }
-        size_t next_elem_size = tdc_dtype_size(next);
-        if (next_elem_size == 0) { st = TDC_E_UNSUPPORTED; goto cleanup_side; }
-        size_t next_bytes = driver_xform_out_bytes(xid, walk, walk_bytes, next);
-        if (next_bytes == SIZE_MAX) { st = TDC_E_CORRUPT; goto cleanup_side; }
-        walk       = next;
-        walk_bytes = next_bytes;
+        st = driver_xform_walk_step(xid, walk, walk_bytes,
+                                    xparams.xform_params[i],
+                                    &walk, &walk_bytes);
+        if (st != TDC_OK) goto cleanup_side;
         chain_len  = i + 1;
     }
 

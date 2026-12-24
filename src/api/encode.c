@@ -162,6 +162,19 @@ tdc_status tdc_encode_block(const tdc_block      *src,
      * model's residual dtype, and its side meta are all in scope. */
     int64_t n_elems_top = shape_n_elems(&src->shape);
     const int zero_residual = (n_elems_top > 0) && (bufs[cur].size == 0);
+
+    /* The decoder derives the residual dtype from the model id (and side
+     * metadata), which for a user-registered model means the input dtype.
+     * Refuse a model that emitted another one: the record could not be
+     * read back. */
+    if (n_elems_top > 0 &&
+        cur_dtype != driver_model_residual_dtype(spec->model, src->dtype,
+                                                 side_meta.data,
+                                                 side_meta.size)) {
+        st = TDC_E_UNSUPPORTED;
+        goto cleanup;
+    }
+
     size_t   zero_residual_bytes = 0;
     if (zero_residual) {
         size_t relem = tdc_dtype_size(cur_dtype);
@@ -203,6 +216,22 @@ tdc_status tdc_encode_block(const tdc_block      *src,
                         cur_dtype, spec->xform_params[i],
                         &bufs[1 - cur], &next_dtype);
         if (st != TDC_OK) goto cleanup;
+
+        /* The decoder re-derives this slot's output dtype and byte count
+         * from the ids and params alone. Refuse a transform whose actual
+         * output differs: the record could not be read back. */
+        {
+            tdc_dtype walk_dtype = (tdc_dtype)0;
+            size_t    walk_bytes = 0;
+            st = driver_xform_walk_step(xid, cur_dtype, bufs[cur].size,
+                                        spec->xform_params[i],
+                                        &walk_dtype, &walk_bytes);
+            if (st != TDC_OK || walk_dtype != next_dtype ||
+                walk_bytes != bufs[1 - cur].size) {
+                st = TDC_E_UNSUPPORTED;
+                goto cleanup;
+            }
+        }
 
         /* Append a TLV entry for this slot if the transform has params
          * the driver knows how to serialize. The serializer is owned by

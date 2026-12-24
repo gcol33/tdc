@@ -33,6 +33,7 @@
 
 #include "tdc/types.h"
 #include "tdc/codec.h"
+#include "tdc/plugin.h"
 
 #include "../core/buffer.h"
 
@@ -378,6 +379,12 @@ static inline int64_t driver_model_residual_len(tdc_model_id   mid,
  * For QUANTIZE the output dtype is the params target field. For
  * ZIGZAG/BYTE_SHUFFLE/BIT_SHUFFLE it is statically derivable from `in`.
  *
+ * A user-registered transform (id in the plugin range) has no rule the
+ * driver can know and the block record stores no per-slot dtype, so it
+ * is taken to preserve the dtype. The encoder holds registered
+ * transforms to that (see driver_xform_walk_step), which keeps every
+ * record it writes decodable.
+ *
  * Returns 0 if `xid` is unknown or QUANTIZE is missing required params.
  */
 static inline tdc_dtype driver_xform_out_dtype(tdc_xform_id xid,
@@ -402,7 +409,11 @@ static inline tdc_dtype driver_xform_out_dtype(tdc_xform_id xid,
             return qp->target;
         }
         case TDC_XFORM_NONE:
+            return (tdc_dtype)0;
         default:
+            if ((uint32_t)xid >= TDC_PLUGIN_ID_MIN &&
+                (uint32_t)xid <= TDC_PLUGIN_ID_MAX)
+                return in;
             return (tdc_dtype)0;
     }
 }
@@ -433,6 +444,34 @@ static inline size_t driver_xform_out_bytes(tdc_xform_id xid,
         return in_elem * 8u * ((n_elems + 7u) / 8u);
     }
     return n_elems * out_elem;
+}
+
+/* ----- Static transform walk: one forward step ---------------------------- */
+/*
+ * Derives what transform `xid` emits for `in_bytes` bytes of dtype `in`
+ * without running it. The decoder walks the chain with this to recover
+ * each slot's input dtype and byte count; the encoder checks each
+ * transform's actual output against it, so a transform whose output the
+ * walk cannot reproduce is refused at encode instead of producing a
+ * record that fails to decode.
+ *
+ * Returns TDC_E_UNSUPPORTED when the output dtype cannot be derived and
+ * TDC_E_CORRUPT when `in_bytes` is not a whole number of elements.
+ */
+static inline tdc_status driver_xform_walk_step(tdc_xform_id xid,
+                                                tdc_dtype    in,
+                                                size_t       in_bytes,
+                                                const void  *params,
+                                                tdc_dtype   *out,
+                                                size_t      *out_bytes) {
+    tdc_dtype next = driver_xform_out_dtype(xid, in, params);
+    if (next == (tdc_dtype)0 || tdc_dtype_size(next) == 0)
+        return TDC_E_UNSUPPORTED;
+    size_t next_bytes = driver_xform_out_bytes(xid, in, in_bytes, next);
+    if (next_bytes == SIZE_MAX) return TDC_E_CORRUPT;
+    *out       = next;
+    *out_bytes = next_bytes;
+    return TDC_OK;
 }
 
 #ifdef __cplusplus
