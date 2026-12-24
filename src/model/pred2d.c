@@ -19,12 +19,11 @@
  * lands.
  *
  * Accepted dtypes: i8, i16, i32, i64, u8, u16, u32, u64, f16, f32, f64.
- * The 64-bit integer kernels reuse paeth64 for the working arithmetic;
- * `a + b - c` can overflow at the extremes of the int64 range, but no
- * realistic raster has neighboring pixels separated by ~INT64_MAX, and
- * the residual store goes through the unsigned narrow counterpart so
- * encode and decode wrap symmetrically. Floats use the ordered-uint
- * mapping path described under "Float predictor path" below.
+ * The 64-bit integer kernels work in int64 with two's-complement
+ * wrapping add/sub (see PRED2D_*_WRAP64), so neighbours at the extremes
+ * of the int64 range predict the same wrapped value on encode and
+ * decode. Floats use the ordered-uint mapping path described under
+ * "Float predictor path" below.
  *
  * Accepted layouts: RASTER_2D only. shape.rank must be 2 with row-major
  * contiguous storage:
@@ -462,14 +461,35 @@ static inline int32_t paeth32(int32_t a, int32_t b, int32_t c) {
     return ((pa <= pb) & (pa <= pc)) ? a : r;
 }
 
+/* Two's-complement wrapping add/sub on int64. The 64-bit kernels have no
+ * wider working type, so their neighbour arithmetic is defined modulo
+ * 2^64; the unsigned detour keeps that wrap well-defined in C. Encode and
+ * decode share these helpers, so a wrapped prediction is the same value
+ * on both sides. */
+static inline int64_t pred2d_wrap_add64(int64_t a, int64_t b) {
+    return (int64_t)((uint64_t)a + (uint64_t)b);
+}
+
+static inline int64_t pred2d_wrap_sub64(int64_t a, int64_t b) {
+    return (int64_t)((uint64_t)a - (uint64_t)b);
+}
+
 static inline int64_t paeth64(int64_t a, int64_t b, int64_t c) {
-    int64_t p  = a + b - c;
-    int64_t pa = p > a ? p - a : a - p;
-    int64_t pb = p > b ? p - b : b - p;
-    int64_t pc = p > c ? p - c : c - p;
+    int64_t p  = pred2d_wrap_sub64(pred2d_wrap_add64(a, b), c);
+    int64_t pa = p > a ? pred2d_wrap_sub64(p, a) : pred2d_wrap_sub64(a, p);
+    int64_t pb = p > b ? pred2d_wrap_sub64(p, b) : pred2d_wrap_sub64(b, p);
+    int64_t pc = p > c ? pred2d_wrap_sub64(p, c) : pred2d_wrap_sub64(c, p);
     int64_t r  = (pb <= pc) ? b : c;
     return ((pa <= pb) & (pa <= pc)) ? a : r;
 }
+
+/* Working-type add/sub for the typed kernels. Dtypes up to 32 bits run in
+ * a strictly wider signed type and cannot overflow it; the 64-bit dtypes
+ * run in int64 and wrap. */
+#define PRED2D_ADD_WIDE(a, b)   ((a) + (b))
+#define PRED2D_SUB_WIDE(a, b)   ((a) - (b))
+#define PRED2D_ADD_WRAP64(a, b) pred2d_wrap_add64((a), (b))
+#define PRED2D_SUB_WRAP64(a, b) pred2d_wrap_sub64((a), (b))
 
 /* ----- Typed kernel template --------------------------------------------- */
 /*
@@ -513,7 +533,7 @@ static inline int64_t paeth64(int64_t a, int64_t b, int64_t c) {
 #  define IF_SCALAR(code) code
 #endif
 
-#define DEFINE_PRED2D_TYPED(SUFFIX, T, U, W, PAETH)                            \
+#define DEFINE_PRED2D_TYPED(SUFFIX, T, U, W, PAETH, ADD, SUB)                  \
                                                                                \
 static void pred2d_enc_##SUFFIX(tdc_pred2d_kind kind,                          \
                                 const T *src, T *res,                          \
@@ -530,7 +550,7 @@ static void pred2d_enc_##SUFFIX(tdc_pred2d_kind kind,                          \
             for (int64_t col = 1; col < nx; ++col) {                           \
                 W val  = (W)src[col];                                          \
                 W left = (W)src[col - 1];                                      \
-                *(U *)&res[col] = (U)(val - left);                             \
+                *(U *)&res[col] = (U)SUB(val, left);                           \
             }                                                                  \
             break;                                                             \
         case TDC_PRED2D_UP:                                                    \
@@ -541,7 +561,7 @@ static void pred2d_enc_##SUFFIX(tdc_pred2d_kind kind,                          \
             for (int64_t col = 1; col < nx; ++col) {                           \
                 W val  = (W)src[col];                                          \
                 W left = (W)src[col - 1];                                      \
-                *(U *)&res[col] = (U)(val - left / 2);                         \
+                *(U *)&res[col] = (U)SUB(val, left / 2);                       \
             }                                                                  \
             break;                                                             \
         default: break;                                                        \
@@ -557,7 +577,7 @@ static void pred2d_enc_##SUFFIX(tdc_pred2d_kind kind,                          \
                 for (int64_t col = 1; col < nx; ++col) {                       \
                     W val  = (W)s0[col];                                       \
                     W left = (W)s0[col - 1];                                   \
-                    *(U *)&r0[col] = (U)(val - left);                          \
+                    *(U *)&r0[col] = (U)SUB(val, left);                        \
                 }                                                              \
             }                                                                  \
             break;                                                             \
@@ -572,13 +592,13 @@ static void pred2d_enc_##SUFFIX(tdc_pred2d_kind kind,                          \
                 (void)_esz; /* used only when SIMD is enabled */               \
                 (void)_nb;                                                     \
 IF_SSE2(        pred2d_up_enc_row_sse2((uint8_t *)r0,                          \
-                    (const uint8_t *)s0, (const uint8_t *)s1, _nb, _esz);)    \
+                    (const uint8_t *)s0, (const uint8_t *)s1, _nb, _esz);)     \
 IF_NEON(        pred2d_up_enc_row_neon((uint8_t *)r0,                          \
-                    (const uint8_t *)s0, (const uint8_t *)s1, _nb, _esz);)    \
+                    (const uint8_t *)s0, (const uint8_t *)s1, _nb, _esz);)     \
 IF_SCALAR(      for (int64_t col = 0; col < nx; ++col) {                       \
                     W val = (W)s0[col];                                        \
                     W up  = (W)s1[col];                                        \
-                    *(U *)&r0[col] = (U)(val - up);                            \
+                    *(U *)&r0[col] = (U)SUB(val, up);                          \
                 })                                                             \
             }                                                                  \
             break;                                                             \
@@ -592,13 +612,13 @@ IF_SCALAR(      for (int64_t col = 0; col < nx; ++col) {                       \
                 {                                                              \
                     W val = (W)s0[0];                                          \
                     W up  = (W)s1[0];                                          \
-                    *(U *)&r0[0] = (U)(val - up / 2);                          \
+                    *(U *)&r0[0] = (U)SUB(val, up / 2);                        \
                 }                                                              \
                 for (int64_t col = 1; col < nx; ++col) {                       \
                     W val  = (W)s0[col];                                       \
                     W left = (W)s0[col - 1];                                   \
                     W up   = (W)s1[col];                                       \
-                    *(U *)&r0[col] = (U)(val - (left + up) / 2);               \
+                    *(U *)&r0[col] = (U)SUB(val, ADD(left, up) / 2);           \
                 }                                                              \
             }                                                                  \
             break;                                                             \
@@ -612,7 +632,7 @@ IF_SCALAR(      for (int64_t col = 0; col < nx; ++col) {                       \
                 {                                                              \
                     W val = (W)s0[0];                                          \
                     W up  = (W)s1[0];                                          \
-                    *(U *)&r0[0] = (U)(val - up);                              \
+                    *(U *)&r0[0] = (U)SUB(val, up);                            \
                 }                                                              \
                 for (int64_t col = 1; col < nx; ++col) {                       \
                     W val    = (W)s0[col];                                     \
@@ -620,7 +640,7 @@ IF_SCALAR(      for (int64_t col = 0; col < nx; ++col) {                       \
                     W up     = (W)s1[col];                                     \
                     W upleft = (W)s1[col - 1];                                 \
                     W pred   = PAETH(left, up, upleft);                        \
-                    *(U *)&r0[col] = (U)(val - pred);                          \
+                    *(U *)&r0[col] = (U)SUB(val, pred);                        \
                 }                                                              \
             }                                                                  \
             break;                                                             \
@@ -642,7 +662,7 @@ static void pred2d_dec_##SUFFIX(tdc_pred2d_kind kind,                          \
             for (int64_t col = 1; col < nx; ++col) {                           \
                 W rv   = (W)res[col];                                          \
                 W left = (W)dst[col - 1];                                      \
-                *(U *)&dst[col] = (U)(rv + left);                              \
+                *(U *)&dst[col] = (U)ADD(rv, left);                            \
             }                                                                  \
             break;                                                             \
         case TDC_PRED2D_UP:                                                    \
@@ -653,7 +673,7 @@ static void pred2d_dec_##SUFFIX(tdc_pred2d_kind kind,                          \
             for (int64_t col = 1; col < nx; ++col) {                           \
                 W rv   = (W)res[col];                                          \
                 W left = (W)dst[col - 1];                                      \
-                *(U *)&dst[col] = (U)(rv + left / 2);                          \
+                *(U *)&dst[col] = (U)ADD(rv, left / 2);                        \
             }                                                                  \
             break;                                                             \
         default: break;                                                        \
@@ -668,7 +688,7 @@ static void pred2d_dec_##SUFFIX(tdc_pred2d_kind kind,                          \
                 for (int64_t col = 1; col < nx; ++col) {                       \
                     W rv   = (W)r0[col];                                       \
                     W left = (W)d0[col - 1];                                   \
-                    *(U *)&d0[col] = (U)(rv + left);                           \
+                    *(U *)&d0[col] = (U)ADD(rv, left);                         \
                 }                                                              \
             }                                                                  \
             break;                                                             \
@@ -683,13 +703,13 @@ static void pred2d_dec_##SUFFIX(tdc_pred2d_kind kind,                          \
                 (void)_esz;                                                    \
                 (void)_nb;                                                     \
 IF_SSE2(        pred2d_up_dec_row_sse2((uint8_t *)d0,                          \
-                    (const uint8_t *)r0, (const uint8_t *)d1, _nb, _esz);)    \
+                    (const uint8_t *)r0, (const uint8_t *)d1, _nb, _esz);)     \
 IF_NEON(        pred2d_up_dec_row_neon((uint8_t *)d0,                          \
-                    (const uint8_t *)r0, (const uint8_t *)d1, _nb, _esz);)    \
+                    (const uint8_t *)r0, (const uint8_t *)d1, _nb, _esz);)     \
 IF_SCALAR(      for (int64_t col = 0; col < nx; ++col) {                       \
-                    W rv = (W)r0[col];                                          \
-                    W up = (W)d1[col];                                          \
-                    *(U *)&d0[col] = (U)(rv + up);                              \
+                    W rv = (W)r0[col];                                         \
+                    W up = (W)d1[col];                                         \
+                    *(U *)&d0[col] = (U)ADD(rv, up);                           \
                 })                                                             \
             }                                                                  \
             break;                                                             \
@@ -702,13 +722,13 @@ IF_SCALAR(      for (int64_t col = 0; col < nx; ++col) {                       \
                 {                                                              \
                     W rv = (W)r0[0];                                           \
                     W up = (W)d1[0];                                           \
-                    *(U *)&d0[0] = (U)(rv + up / 2);                           \
+                    *(U *)&d0[0] = (U)ADD(rv, up / 2);                         \
                 }                                                              \
                 for (int64_t col = 1; col < nx; ++col) {                       \
                     W rv   = (W)r0[col];                                       \
                     W left = (W)d0[col - 1];                                   \
                     W up   = (W)d1[col];                                       \
-                    *(U *)&d0[col] = (U)(rv + (left + up) / 2);                \
+                    *(U *)&d0[col] = (U)ADD(rv, ADD(left, up) / 2);            \
                 }                                                              \
             }                                                                  \
             break;                                                             \
@@ -721,7 +741,7 @@ IF_SCALAR(      for (int64_t col = 0; col < nx; ++col) {                       \
                 {                                                              \
                     W rv = (W)r0[0];                                           \
                     W up = (W)d1[0];                                           \
-                    *(U *)&d0[0] = (U)(rv + up);                               \
+                    *(U *)&d0[0] = (U)ADD(rv, up);                             \
                 }                                                              \
                 for (int64_t col = 1; col < nx; ++col) {                       \
                     W rv     = (W)r0[col];                                     \
@@ -729,7 +749,7 @@ IF_SCALAR(      for (int64_t col = 0; col < nx; ++col) {                       \
                     W up     = (W)d1[col];                                     \
                     W upleft = (W)d1[col - 1];                                 \
                     W pred   = PAETH(left, up, upleft);                        \
-                    *(U *)&d0[col] = (U)(rv + pred);                           \
+                    *(U *)&d0[col] = (U)ADD(rv, pred);                         \
                 }                                                              \
             }                                                                  \
             break;                                                             \
@@ -738,19 +758,27 @@ IF_SCALAR(      for (int64_t col = 0; col < nx; ++col) {                       \
     }                                                                          \
 }
 
-DEFINE_PRED2D_TYPED(i8,  int8_t,   uint8_t,  int32_t, paeth32)
-DEFINE_PRED2D_TYPED(u8,  uint8_t,  uint8_t,  int32_t, paeth32)
-DEFINE_PRED2D_TYPED(i16, int16_t,  uint16_t, int32_t, paeth32)
-DEFINE_PRED2D_TYPED(u16, uint16_t, uint16_t, int32_t, paeth32)
-DEFINE_PRED2D_TYPED(i32, int32_t,  uint32_t, int64_t, paeth64)
-DEFINE_PRED2D_TYPED(u32, uint32_t, uint32_t, int64_t, paeth64)
-/* 64-bit kernels reuse paeth64 / int64 working type. The paeth term
- * `a + b - c` can overflow at the int64 extremes, but real raster data
- * never spans that range; encode and decode wrap symmetrically through
- * the unsigned narrow store, so any path that survives encode also
- * round-trips on decode. */
-DEFINE_PRED2D_TYPED(i64, int64_t,  uint64_t, int64_t, paeth64)
-DEFINE_PRED2D_TYPED(u64, uint64_t, uint64_t, int64_t, paeth64)
+DEFINE_PRED2D_TYPED(i8,  int8_t,   uint8_t,  int32_t, paeth32,
+                    PRED2D_ADD_WIDE, PRED2D_SUB_WIDE)
+DEFINE_PRED2D_TYPED(u8,  uint8_t,  uint8_t,  int32_t, paeth32,
+                    PRED2D_ADD_WIDE, PRED2D_SUB_WIDE)
+DEFINE_PRED2D_TYPED(i16, int16_t,  uint16_t, int32_t, paeth32,
+                    PRED2D_ADD_WIDE, PRED2D_SUB_WIDE)
+DEFINE_PRED2D_TYPED(u16, uint16_t, uint16_t, int32_t, paeth32,
+                    PRED2D_ADD_WIDE, PRED2D_SUB_WIDE)
+DEFINE_PRED2D_TYPED(i32, int32_t,  uint32_t, int64_t, paeth64,
+                    PRED2D_ADD_WIDE, PRED2D_SUB_WIDE)
+DEFINE_PRED2D_TYPED(u32, uint32_t, uint32_t, int64_t, paeth64,
+                    PRED2D_ADD_WIDE, PRED2D_SUB_WIDE)
+/* The 64-bit kernels have int64 as both element and working type, so
+ * every neighbour sum and difference wraps modulo 2^64 through the
+ * PRED2D_*_WRAP64 operations. The u64 kernel reads its elements as int64:
+ * differences are unaffected, AVERAGE and PAETH predict from the
+ * reinterpreted values on encode and decode alike. */
+DEFINE_PRED2D_TYPED(i64, int64_t,  uint64_t, int64_t, paeth64,
+                    PRED2D_ADD_WRAP64, PRED2D_SUB_WRAP64)
+DEFINE_PRED2D_TYPED(u64, uint64_t, uint64_t, int64_t, paeth64,
+                    PRED2D_ADD_WRAP64, PRED2D_SUB_WRAP64)
 
 #undef DEFINE_PRED2D_TYPED
 #undef IF_SSE2
