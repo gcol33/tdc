@@ -763,6 +763,7 @@ static tdc_status lz_encode_core(const uint8_t *src, uint32_t src_size,
 
     if (seq_count == 0) {
         /* Empty parse (input too short or trivial) — fall back. */
+        lz_free(dst, seqs);
         return lz_encode_literal_only(src, src_size, dst);
     }
 

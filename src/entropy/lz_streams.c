@@ -1158,6 +1158,7 @@ static tdc_status lzs_encode(const uint8_t *src, size_t src_size,
     }
 
     if (seq_count == 0) {
+        lzs_free(dst, seqs);
         return lzs_encode_passthrough(src, (uint32_t)src_size, dst);
     }
 
@@ -1256,6 +1257,7 @@ static tdc_status lzs_encode(const uint8_t *src, size_t src_size,
         lzs_filter_short_matches(seqs, &seq_count, min_match);
 
         if (seq_count == 0) {
+            lzs_free(dst, seqs);
             return lzs_encode_passthrough(src, (uint32_t)src_size, dst);
         }
     }
